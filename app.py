@@ -44,7 +44,7 @@ CATALOG_GROUP_ID = os.environ.get('CATALOG_GROUP_ID') or SEX_GROUP_ID
 
 # TeleBot dekoratorlari token bo'lmaganda ham yuklanishi uchun vaqtinchalik qiymat.
 # Haqiqiy polling faqat BOT_TOKEN berilganda ishga tushadi.
-bot = telebot.TeleBot(BOT_TOKEN or "000000:PLACEHOLDER_TOKEN")
+bot = telebot.TeleBot(BOT_TOKEN or "000000:PLACEHOLDER_TOKEN", threaded=False)
 app = Flask(__name__)
 BASE_DIR = os.path.abspath(os.path.dirname(__file__))
 DB_NAME = os.environ.get('DB_NAME', os.path.join(BASE_DIR, 'xoji_aka_factory.db'))  # Standart holatda aynan shu fayl yonidagi eski baza ishlatiladi
@@ -121,10 +121,42 @@ user_steps = {}
 # Slayd uchun foydalanuvchining turgan joyi (index)
 catalog_indexes = {}
 
+class BusinessBackupConnection(sqlite3.Connection):
+    def _check_backup(self):
+        current = self.total_changes
+        previous = getattr(self, "_backup_changes", 0)
+        self._backup_changes = current
+
+        if current == previous:
+            return
+
+        try:
+            backup = globals().get("create_database_backup")
+            if callable(backup):
+                backup()
+        except Exception:
+            app.logger.exception("Operatsiyadan keyingi zaxira xatosi")
+
+    def commit(self):
+        result = super().commit()
+        self._check_backup()
+        return result
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        result = super().__exit__(exc_type, exc_value, traceback)
+        if exc_type is None:
+            self._check_backup()
+        return result
+
+
 def get_db_connection():
-  conn = sqlite3.connect(DB_NAME)
-  conn.row_factory = sqlite3.Row
-  return conn
+    conn = sqlite3.connect(
+        DB_NAME,
+        factory=BusinessBackupConnection
+    )
+    conn.row_factory = sqlite3.Row
+    return conn
+
 
 
 def ensure_catalog_weight_column(conn):
@@ -352,18 +384,66 @@ def restore_database_from_cloud():
     except OSError: pass
 
 
+
+def business_backup_signature(path):
+    from pathlib import Path
+
+    digest = hashlib.sha256()
+    conn = sqlite3.connect(
+        Path(path).resolve().as_uri() + "?mode=ro",
+        uri=True
+    )
+
+    try:
+        schema = conn.execute(
+            "SELECT type, name, tbl_name, sql "
+            "FROM sqlite_master "
+            "WHERE name NOT LIKE 'sqlite_%' "
+            "ORDER BY type, name"
+        ).fetchall()
+
+        digest.update(repr(schema).encode("utf-8"))
+
+        for kind, name, _, _ in schema:
+            if kind != "table":
+                continue
+
+            if name in ("audit_log", "sqlite_sequence"):
+                continue
+
+            table = '"' + name.replace('"', '""') + '"'
+
+            digest.update(repr(name).encode("utf-8"))
+
+            rows = conn.execute(
+                "SELECT * FROM " + table
+            )
+
+            for row in sorted(
+                repr(tuple(r)) for r in rows
+            ):
+                digest.update(row.encode("utf-8"))
+                digest.update(b"\n")
+
+        return digest.hexdigest()
+    finally:
+        conn.close()
+
+
 def create_database_backup():
   """SQLite backup API bilan izchil nusxa yaratadi va Supabase'ga yuklaydi."""
-  if not _db_backup_lock.acquire(blocking=False):
-    app.logger.info('Oldingi DB zaxiralash jarayoni hali tugamagan; bu safar o‘tkazildi.')
-    return False
+  _db_backup_lock.acquire()
   destination = None
+  lock_handle = None
   try:
+    import fcntl
+    lock_handle = open(DB_NAME + '.backup.lock', 'a')
+    fcntl.flock(lock_handle, fcntl.LOCK_EX)
     if not os.path.exists(DB_NAME) or os.path.getsize(DB_NAME) == 0:
       app.logger.warning('DB fayli hali mavjud emas; zaxira olinmadi.')
       return False
     os.makedirs(BACKUP_DIR, exist_ok=True)
-    stamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+    stamp = datetime.now().strftime('%Y%m%d_%H%M%S_%f')
     destination = os.path.join(BACKUP_DIR, f'xoji_aka_factory_{stamp}.db')
     source_conn = sqlite3.connect(DB_NAME, timeout=30)
     target_conn = sqlite3.connect(destination)
@@ -375,9 +455,24 @@ def create_database_backup():
     if SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY:
       with open(destination, 'rb') as f:
         payload = f.read()
+      signature = business_backup_signature(destination)
+      hash_file = DB_NAME + '.backup.business.sha256'
+      previous = ''
+      if os.path.exists(hash_file):
+        with open(hash_file, 'r') as f:
+          previous = f.read().strip()
+
+      if signature == previous:
+        os.remove(destination)
+        return True
+
       req = urllib.request.Request(_supabase_storage_url(), data=payload, headers=_supabase_headers(), method='POST')
       with urllib.request.urlopen(req, timeout=90) as response:
         response.read()
+
+      with open(hash_file + '.tmp', 'w') as f:
+        f.write(signature)
+      os.replace(hash_file + '.tmp', hash_file)
       app.logger.info('DB bulutga muvaffaqiyatli zaxiralandi (%s bayt).', len(payload))
     else:
       app.logger.warning('DB faqat vaqtinchalik lokal papkaga saqlandi; Supabase Environment sozlanmagan!')
@@ -390,7 +485,11 @@ def create_database_backup():
     app.logger.exception('Avtomatik bulut DB zaxirasida xato')
     return False
   finally:
-    _db_backup_lock.release()
+    try:
+      if lock_handle is not None:
+        lock_handle.close()
+    finally:
+      _db_backup_lock.release()
 
 
 def backup_scheduler():
@@ -4859,7 +4958,7 @@ function addEditModalRow(selectedProd = '', qtyVal = '1') {
 def audit_web_post(response):
     # Muhim web amallari uchun umumiy iz: endpoint, natija va parolsiz forma maydonlari.
     try:
-        if request.method == 'POST' and request.endpoint not in ('login',) and response.status_code < 500:
+        if request.method == 'POST' and request.endpoint not in ('login', 'telegram_webhook') and response.status_code < 500:
             fields = {}
             for key in request.form.keys():
                 if any(secret in key.lower() for secret in ('password', 'token', 'secret', 'sig')):
@@ -4890,7 +4989,7 @@ def restrict_access():
     # har bir route ichida tg_id + 15 daqiqalik HMAC imzosi alohida tekshiriladi.
     allowed_routes = {
         'login', 'static', 'agent_webapp', 'staff_webapp',
-        'agent_catalog_webapp', 'public_catalog', 'catalog_image', 'healthz'
+        'agent_catalog_webapp', 'public_catalog', 'catalog_image', 'healthz', 'telegram_webhook', 'scheduled_tasks'
     }
     mini_app_path = request.path.startswith((
         '/agent_app/', '/staff_app/', '/agent_catalog/'
@@ -6919,6 +7018,234 @@ def run_daily_business_reports():
                 bot.send_message(ADMIN_ID,msg); sent=day
         except Exception: app.logger.exception('Kunlik hisobot yuborishda xato')
         time.sleep(30)
+
+
+
+
+@app.route('/telegram-webhook', methods=['POST'])
+def telegram_webhook():
+    secret = os.environ.get('TELEGRAM_WEBHOOK_SECRET', '')
+    received = request.headers.get(
+        'X-Telegram-Bot-Api-Secret-Token', ''
+    )
+
+    if not secret or not hmac.compare_digest(secret, received):
+        return 'Forbidden', 403
+
+    update = types.Update.de_json(
+        request.get_data(as_text=True)
+    )
+    bot.process_new_updates([update])
+    return 'OK', 200
+
+
+
+def database_stamp():
+    result = []
+    for suffix in ('', '-wal'):
+        try:
+            st = os.stat(DB_NAME + suffix)
+            result.append((st.st_size, st.st_mtime_ns))
+        except FileNotFoundError:
+            result.append(None)
+    return tuple(result)
+
+
+_last_backup_stamp = None
+_last_backup_attempt = 0
+
+
+@app.after_request
+def backup_after_operation(response):
+    global _last_backup_stamp
+
+    try:
+        current = database_stamp()
+
+        if current != _last_backup_stamp:
+            _last_backup_stamp = current
+            create_database_backup()
+
+    except Exception:
+        app.logger.exception("DB zaxirasini tekshirishda xato")
+
+    return response
+
+
+
+
+
+
+def run_scheduled_notifications():
+    from pathlib import Path
+    from html import escape
+
+    now = datetime.now(timezone(timedelta(hours=5)))
+    day = now.strftime('%Y-%m-%d')
+
+    state = Path(DB_NAME + '.tasks.' + day)
+    sent = set()
+
+    if state.exists():
+        sent = set(state.read_text().splitlines())
+
+    def send_once(tag, chat_id, message, **kwargs):
+        if tag in sent:
+            return
+
+        try:
+            bot.send_message(
+                chat_id, message, timeout=5, **kwargs
+            )
+            with state.open('a', encoding='utf-8') as f:
+                f.write(tag + '\n')
+                f.flush()
+                os.fsync(f.fileno())
+            sent.add(tag)
+        except Exception as error:
+            app.logger.warning(
+                'Notification error: %s',
+                type(error).__name__
+            )
+
+    conn = get_db_connection()
+
+    try:
+        st = conn.execute(
+            'SELECT * FROM daily_report_settings WHERE id=1'
+        ).fetchone()
+
+        if st and st['enabled'] and \
+           now.strftime('%H:%M') >= st['send_time'] and \
+           'daily_report' not in sent:
+
+            r = conn.execute(
+                "SELECT COALESCE(SUM(total_sum),0) t,"
+                "COALESCE(SUM(cost_total),0) c,COUNT(*) n "
+                "FROM orders WHERE substr(date,1,10)=? "
+                "AND status!='Bekor'", (day,)
+            ).fetchone()
+
+            e = conn.execute(
+                "SELECT COALESCE(SUM(amount),0) e "
+                "FROM expenses WHERE substr(date,1,10)=?",
+                (day,)
+            ).fetchone()['e']
+
+            debt = conn.execute(
+                'SELECT COALESCE(SUM(debt),0) d FROM shops'
+            ).fetchone()['d']
+
+            profit = (
+                safe_number(r['t'])
+                - safe_number(r['c'])
+                - safe_number(e)
+            )
+
+            msg = (
+                f"📊 XOJI AKA — KUNLIK HISOBOT\n"
+                f"Tushum: {safe_number(r['t']):,.0f} so‘m\n"
+                f"Taxminiy foyda: {profit:,.0f} so‘m\n"
+                f"Buyurtmalar: {r['n']} ta\n"
+                f"Jami qarz: {safe_number(debt):,.0f} so‘m"
+            )
+
+            send_once('daily_report', ADMIN_ID, msg)
+
+        if 8 <= now.hour < 20:
+            agents = conn.execute(
+                "SELECT tg_id,name,territory FROM users "
+                "WHERE role LIKE '%agent%'"
+            ).fetchall()
+
+            shops = conn.execute(
+                "SELECT name,territory,region,debt,next_visit_date "
+                "FROM shops "
+                "WHERE COALESCE(next_visit_date,'')!='' "
+                "AND next_visit_date<=? "
+                "ORDER BY next_visit_date,name", (day,)
+            ).fetchall()
+
+            for agent in agents:
+                if not agent['tg_id']:
+                    continue
+
+                tag = 'visit_' + str(agent['tg_id'])
+
+                if tag in sent:
+                    continue
+
+                territory = (agent['territory'] or '').strip()
+
+                relevant = [
+                    sh for sh in shops
+                    if not territory or not sh['territory']
+                    or sh['territory'] == territory
+                ]
+
+                if not relevant:
+                    continue
+
+                lines = [
+                    "📅 AKB TASHRIF ESLATMASI",
+                    f"👤 Agent: {agent['name']}",
+                    ""
+                ]
+
+                for sh in relevant[:30]:
+                    due = sh['next_visit_date']
+                    status = (
+                        '🔴 KECHIKKAN' if due < day
+                        else '🟡 BUGUN'
+                    )
+                    area = sh['territory'] or sh['region'] or 'Hudud belgilanmagan'
+                    lines.append(
+                        f"{status} — {sh['name']} | {area} | "
+                        f"Qarz: {safe_number(sh['debt']):,.0f} so‘m | "
+                        f"Reja: {due}"
+                    )
+
+                lines.append(
+                    "\nWeb kabinetda tashrifni qayd eting."
+                )
+
+                send_once(
+                    tag,
+                    int(agent['tg_id']),
+                    '\n'.join(lines)[:4000]
+                )
+
+    finally:
+        conn.close()
+
+
+@app.route('/scheduled-tasks/<key>', methods=['GET'])
+def scheduled_tasks(key):
+    secret = os.environ.get('TASK_SECRET', '')
+
+    if not secret or not hmac.compare_digest(secret, key):
+        return 'Forbidden', 403
+
+    import fcntl
+
+    with open(DB_NAME + '.tasks.lock', 'a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return 'Busy', 200
+
+        try:
+            run_scheduled_notifications()
+        except Exception as error:
+            app.logger.warning(
+                'Scheduled notifications error: %s',
+                type(error).__name__
+            )
+
+        if create_database_backup():
+            return 'OK', 200
+
+        return 'Backup failed', 503
 
 
 if __name__ == '__main__':
