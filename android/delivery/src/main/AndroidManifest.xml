@@ -8,7 +8,7 @@
 
     <application
         android:allowBackup="false"
-        android:label="Xoji Aka Delivery"
+        android:label="XA Ekspeditor"
         android:icon="@drawable/ic_launcher"
         android:roundIcon="@drawable/ic_launcher"
         android:supportsRtl="true"
