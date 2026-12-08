@@ -1,0 +1,27 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'uz.xojiaka.mobile'
+    compileSdk 35
+
+    signingConfigs {
+        release {
+            storeFile file(System.getenv('XOJI_KEYSTORE') ?: 'missing.jks')
+            storePassword System.getenv('XOJI_STORE_PASSWORD')
+            keyAlias System.getenv('XOJI_KEY_ALIAS')
+            keyPassword System.getenv('XOJI_KEY_PASSWORD')
+        }
+    }
+    buildTypes {
+        release { signingConfig signingConfigs.release }
+    }
+    defaultConfig {
+        applicationId 'uz.xojiaka.mobile'
+        minSdk 23
+        targetSdk 35
+        versionCode 6
+        versionName '1.5'
+    }
+}

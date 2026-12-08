@@ -1,0 +1,32 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'uz.xojiaka.delivery'
+    compileSdk 35
+
+    defaultConfig {
+        applicationId 'uz.xojiaka.delivery'
+        minSdk 23
+        targetSdk 35
+        versionCode 4
+        versionName '4.0'
+    }
+
+    signingConfigs {
+        release {
+            storeFile file('delivery-signing.jks')
+            storePassword System.getenv('XOJI_STORE_PASSWORD')
+            keyAlias System.getenv('XOJI_KEY_ALIAS')
+            keyPassword System.getenv('XOJI_KEY_PASSWORD')
+        }
+    }
+
+    buildTypes {
+        release {
+            signingConfig signingConfigs.release
+            minifyEnabled false
+        }
+    }
+}

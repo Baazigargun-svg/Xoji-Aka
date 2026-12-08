@@ -3,10 +3,13 @@ import io
 import threading
 import time
 import os
+from dotenv import load_dotenv
+load_dotenv(os.environ.get("XOJI_ENV_FILE", os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")))
 import sqlite3
 import logging
 import hmac
 import hashlib
+import base64
 import shutil
 import uuid
 import re
@@ -15,6 +18,11 @@ import urllib.error
 from html import escape as html_escape
 from imagekitio import ImageKit
 from werkzeug.utils import secure_filename
+from markupsafe import escape as _markup_escape
+def escape(value):
+    return str(_markup_escape(value))
+from werkzeug.security import generate_password_hash, check_password_hash
+from flask import has_request_context
 from urllib.parse import urlencode
 from logging.handlers import RotatingFileHandler
 from flask import (
@@ -37,37 +45,105 @@ from telebot import types
 # --- SOZLAMALAR ---
 # Xavfsizlik: bot tokeni va maxfiy kalitlarni kodga yozmang.
 # Windows PowerShell: $env:BOT_TOKEN="BotFather bergan yangi token"
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
-ADMIN_ID = int(os.environ.get("ADMIN_ID", "6851851908"))
-SEX_GROUP_ID = int(os.environ.get("SEX_GROUP_ID", "-1003936599812"))
-CATALOG_GROUP_ID = os.environ.get('CATALOG_GROUP_ID') or SEX_GROUP_ID
+BOT_TOKEN = ""  # Xoji Aka web-only build: eski Telegram bot tokenlari ishlatilmaydi.
+ADMIN_ID = int(os.environ.get("ADMIN_ID", "0"))  # eski umumiy admin ID ishlatilmaydi
+SEX_GROUP_ID = 0  # har bir tenant o‘z guruh ID sini alohida sozlaydi
+CATALOG_GROUP_ID = 0
 
-# TeleBot dekoratorlari token bo'lmaganda ham yuklanishi uchun vaqtinchalik qiymat.
-# Haqiqiy polling faqat BOT_TOKEN berilganda ishga tushadi.
-bot = telebot.TeleBot(BOT_TOKEN or "000000:PLACEHOLDER_TOKEN", threaded=False)
+# Telegram handlerlari avval dekorator registriga yig‘iladi. Har bir mijoz uchun
+# alohida TeleBot yaratiladi va handlerlar tenant konteksti bilan nusxalanadi.
+_telegram_decorators = telebot.TeleBot("000000:DISABLED_TOKEN")
+_bot_context = threading.local()
+_bot_manager_lock = threading.RLock()
+_tenant_bots = {}
+_tenant_bot_threads = {}
+_tenant_bot_stop_events = {}
+
+class TenantTelegramBotProxy:
+    """Handler ichida chaqirilgan Telegram metodini aynan shu tenant botiga yo‘naltiradi."""
+    def message_handler(self, *args, **kwargs):
+        return _telegram_decorators.message_handler(*args, **kwargs)
+
+    def callback_query_handler(self, *args, **kwargs):
+        return _telegram_decorators.callback_query_handler(*args, **kwargs)
+
+    def __getattr__(self, name):
+        active = getattr(_bot_context, 'bot', None)
+        if active is None:
+            try:
+                if has_request_context():
+                    tid=str(session.get('tenant_id') or '')
+                    active = _tenant_bots.get(tid)
+                    if active is None and tid==XOJI_TENANT:
+                        row=_tenant_telegram_row(tid)
+                        if row and row['enabled'] and row['bot_token_enc']:
+                            active=telebot.TeleBot(_decrypt_bot_token(row['bot_token_enc']),threaded=False)
+                            _register_tenant_bot_handlers(active,tid)
+                            _tenant_bots[tid]=active
+            except Exception:
+                active = None
+        if active is None:
+            return lambda *args, **kwargs: None
+        method = getattr(active, name)
+        if name in {'send_message', 'send_photo', 'send_document', 'send_video', 'send_media_group'}:
+            def safe_send(*args, **kwargs):
+                target = args[0] if args else kwargs.get('chat_id')
+                if target in (None, 0, '0', ''):
+                    return None
+                return method(*args, **kwargs)
+            return safe_send
+        if name == 'register_next_step_handler':
+            def register_next_step(message, callback, *args, **kwargs):
+                tenant_id = getattr(_bot_context, 'tenant_id', None)
+                real_bot = active
+                def scoped_callback(*cb_args, **cb_kwargs):
+                    old_bot = getattr(_bot_context, 'bot', None)
+                    old_tenant = getattr(_bot_context, 'tenant_id', None)
+                    _bot_context.bot = real_bot
+                    _bot_context.tenant_id = tenant_id
+                    try:
+                        return callback(*cb_args, **cb_kwargs)
+                    finally:
+                        _bot_context.bot = old_bot
+                        _bot_context.tenant_id = old_tenant
+                return method(message, scoped_callback, *args, **kwargs)
+            return register_next_step
+        return method
+
+bot = TenantTelegramBotProxy()
 app = Flask(__name__)
 BASE_DIR = os.path.abspath(os.path.dirname(__file__))
-DB_NAME = os.environ.get('DB_NAME', os.path.join(BASE_DIR, 'xoji_aka_factory.db'))  # Standart holatda aynan shu fayl yonidagi eski baza ishlatiladi
+XOJI_TENANT = 'xoji-aka'
+DATA_DIR = os.path.abspath(os.environ.get('XOJI_DATA_DIR', os.path.join(BASE_DIR, 'data')))
+os.makedirs(DATA_DIR, exist_ok=True)
+DB_NAME = os.path.join(DATA_DIR, 'schema.db')
+PLATFORM_DB_NAME = os.path.join(DATA_DIR, 'platform.db')
+TENANT_DB_DIR = os.path.join(DATA_DIR, 'tenants')
+os.makedirs(TENANT_DB_DIR, exist_ok=True)
+XA_OWNER_LOGIN = os.environ.get('XOJI_OWNER_LOGIN', 'xoji-owner').strip()
+XA_OWNER_PASSWORD = os.environ.get('XOJI_OWNER_PASSWORD', '').strip()
 # Render productionida FLASK_SECRET_KEY doimiy Environment Variable bo‘lishi shart.
-app.secret_key = os.environ.get('FLASK_SECRET_KEY') or os.urandom(32)
+_v8_health = {'backup':'Tekshirilmagan','backup_at':'—','startup':'Tekshirilmagan'}
+app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE='Lax', SESSION_COOKIE_SECURE=WEB_BASE_URL.startswith('https://') if 'WEB_BASE_URL' in globals() else True)
+app.secret_key = os.environ.get('FLASK_SECRET_KEY')
+if not app.secret_key:
+    raise RuntimeError('FLASK_SECRET_KEY PythonAnywhere .env sozlamasida majburiy')
 if not os.environ.get('FLASK_SECRET_KEY'):
   app.logger.warning('FLASK_SECRET_KEY sozlanmagan: restartdan keyin sessiyalar bekor bo‘lishi mumkin.')
 # Xatolar jurnali: fayl hajmi 2 MB dan oshsa aylantiriladi.
-LOG_FILE = os.path.join(BASE_DIR, 'xoji_aka_errors.log')
+LOG_FILE = os.path.join(DATA_DIR, 'xoji_errors.log')
 _file_logger = RotatingFileHandler(LOG_FILE, maxBytes=2 * 1024 * 1024, backupCount=5, encoding='utf-8')
 _file_logger.setLevel(logging.INFO)
 _file_logger.setFormatter(logging.Formatter('%(asctime)s | %(levelname)s | %(message)s'))
 app.logger.addHandler(_file_logger)
 app.logger.setLevel(logging.INFO)
-BACKUP_DIR = os.path.join(BASE_DIR, 'db_backups')
-WEB_BASE_URL = (os.environ.get('WEB_BASE_URL') or os.environ.get('RENDER_EXTERNAL_URL') or 'https://xoji-aka.onrender.com').rstrip('/')
+BACKUP_DIR = os.path.join(DATA_DIR, 'db_backups')
+WEB_BASE_URL = (os.environ.get('WEB_BASE_URL') or 'https://xojiaka.pythonanywhere.com').rstrip('/')
 
 app.config['SESSION_COOKIE_HTTPONLY'] = True
 app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
 app.config['MAX_CONTENT_LENGTH'] = 10 * 1024 * 1024
-ADMIN_LOGIN = os.environ.get('ADMIN_LOGIN', 'admin')
-ADMIN_PASSWORD = os.environ.get('ADMIN_PASSWORD', '').strip()
-UPLOAD_FOLDER = os.path.join(BASE_DIR, 'uploads')
+UPLOAD_FOLDER = os.path.join(DATA_DIR, 'uploads')
 CATALOG_UPLOAD_FOLDER = os.path.join(UPLOAD_FOLDER, 'catalog')
 os.makedirs(UPLOAD_FOLDER, exist_ok=True)
 os.makedirs(CATALOG_UPLOAD_FOLDER, exist_ok=True)
@@ -88,11 +164,45 @@ app.logger.info(
     bool(IMAGEKIT_PRIVATE_KEY)
 )
 
+def xa_image_bytes(file_obj):
+    from PIL import Image, ImageOps
+    with Image.open(file_obj.stream) as original:
+        if original.width * original.height > 25_000_000:
+            raise ValueError("Rasm o‘lchami juda katta (25 megapikseldan oshmasin).")
+        image = ImageOps.exif_transpose(original)
+        image.thumbnail((800, 800), Image.Resampling.LANCZOS)
+        image = image.convert('RGBA' if 'A' in image.getbands() or 'transparency' in image.info else 'RGB')
+        for size in (800, 640, 480, 320):
+            image.thumbnail((size, size), Image.Resampling.LANCZOS)
+            for quality in (80, 70, 60, 50):
+                out = io.BytesIO()
+                image.save(out, format='WEBP', quality=quality, method=4)
+                if out.tell() <= 100 * 1024:
+                    return out.getvalue()
+        raise ValueError("Rasmni 100 KB gacha siqib bo‘lmadi.")
+
+
+def xa_catalog_image_url(url):
+    from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
+    try:
+        u = urlsplit(url)
+        endpoint = urlsplit(IMAGEKIT_URL_ENDPOINT or '')
+        if u.scheme != 'https' or not (u.hostname == 'ik.imagekit.io' or (endpoint.hostname and u.hostname == endpoint.hostname)):
+            return url
+        params = parse_qsl(u.query, keep_blank_values=True)
+        if any(k in ('tr', 'ik-s', 'ik-t') for k, v in params):
+            return url
+        params.append(('tr', 'w-640,h-640,c-at_max,q-75,f-webp'))
+        return urlunsplit((u.scheme, u.netloc, u.path, urlencode(params), u.fragment))
+    except ValueError:
+        return url
+
+
 def imagekitga_yuklash(file_obj):
     """Rasmni ImageKit'ga yuklaydi va URL manzilini qaytaradi."""
     if imagekit is None:
         raise RuntimeError(
-            "ImageKit sozlanmagan. Render Environment sozlamalarini tekshiring."
+            "ImageKit sozlanmagan. PythonAnywhere .env sozlamalarini tekshiring."
         )
 
     if not file_obj or not file_obj.filename:
@@ -105,9 +215,9 @@ def imagekitga_yuklash(file_obj):
         raise ValueError("Faqat JPG, JPEG, PNG yoki WEBP rasmlar mumkin.")
 
     result = imagekit.files.upload(
-        file=file_obj.read(),
-        file_name=f"{uuid.uuid4().hex}{extension}",
-        folder="/xoji-aka-products"
+        file=xa_image_bytes(file_obj),
+        file_name=f"{uuid.uuid4().hex}.webp",
+        folder="/xa-sales-products"
     )
 
     if not result.url:
@@ -121,42 +231,96 @@ user_steps = {}
 # Slayd uchun foydalanuvchining turgan joyi (index)
 catalog_indexes = {}
 
-class BusinessBackupConnection(sqlite3.Connection):
-    def _check_backup(self):
-        current = self.total_changes
-        previous = getattr(self, "_backup_changes", 0)
-        self._backup_changes = current
-
-        if current == previous:
-            return
-
-        try:
-            backup = globals().get("create_database_backup")
-            if callable(backup):
-                backup()
-        except Exception:
-            app.logger.exception("Operatsiyadan keyingi zaxira xatosi")
-
-    def commit(self):
-        result = super().commit()
-        self._check_backup()
-        return result
-
-    def __exit__(self, exc_type, exc_value, traceback):
-        result = super().__exit__(exc_type, exc_value, traceback)
-        if exc_type is None:
-            self._check_backup()
-        return result
+def tenant_db_path(tenant_id):
+  # DB_NAME faqat bo'sh sxema shabloni; mijoz ma'lumotlari hech qachon unda saqlanmaydi.
+  slug = re.sub(r'[^a-zA-Z0-9_-]', '', str(tenant_id or ''))[:64]
+  if not slug:
+    raise ValueError('Kompaniya identifikatori bo‘sh bo‘lishi mumkin emas.')
+  return os.path.join(TENANT_DB_DIR, f'{slug}.db')
 
 
 def get_db_connection():
-    conn = sqlite3.connect(
-        DB_NAME,
-        factory=BusinessBackupConnection
-    )
-    conn.row_factory = sqlite3.Row
-    return conn
+  # Web sessiyasi tenant bazasini tanlaydi; bot/background avvalgidek Xoji Aka bazasida qoladi.
+  db_path = DB_NAME
+  try:
+    if has_request_context() and getattr(__import__('flask').g,'xa_public_tenant',None):
+      db_path = tenant_db_path(__import__('flask').g.xa_public_tenant)
+    elif has_request_context() and session.get('tenant_id'):
+      db_path = tenant_db_path(session.get('tenant_id'))
+    elif getattr(_bot_context, 'tenant_id', None):
+      db_path = tenant_db_path(_bot_context.tenant_id)
+  except Exception:
+    raise RuntimeError("Tenant bazasini aniqlab bo‘lmadi")
+  if db_path != DB_NAME and not os.path.isfile(db_path):
+    raise RuntimeError("Tenant bazasi mavjud emas; tiklash zarur")
+  conn = sqlite3.connect(db_path, timeout=30)
+  conn.row_factory = sqlite3.Row
+  conn.execute('PRAGMA foreign_keys=ON')
+  if 'warehouse_audit_connection' in globals(): warehouse_audit_connection(conn)
+  return conn
 
+
+def get_platform_connection():
+  conn = sqlite3.connect(PLATFORM_DB_NAME, timeout=30)
+  conn.row_factory = sqlite3.Row
+  return conn
+
+
+def init_platform_db():
+  os.makedirs(os.path.dirname(os.path.abspath(PLATFORM_DB_NAME)), exist_ok=True)
+  conn = get_platform_connection()
+  conn.executescript('''
+    CREATE TABLE IF NOT EXISTS tenants (
+      id TEXT PRIMARY KEY, name TEXT NOT NULL, db_file TEXT NOT NULL,
+      admin_login TEXT NOT NULL, admin_password_hash TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'active', plan_name TEXT NOT NULL DEFAULT 'Standart',
+      base_price INTEGER NOT NULL DEFAULT 350000, included_agents INTEGER NOT NULL DEFAULT 3,
+      extra_agent_price INTEGER NOT NULL DEFAULT 70000, agent_count INTEGER NOT NULL DEFAULT 3,
+      grace_days INTEGER NOT NULL DEFAULT 3, created_at TEXT NOT NULL, notes TEXT DEFAULT '',
+      subscription_expires_at TEXT NOT NULL DEFAULT ''
+    );
+    CREATE TABLE IF NOT EXISTS platform_payments (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id TEXT NOT NULL, amount INTEGER NOT NULL,
+      provider TEXT DEFAULT '', provider_payment_id TEXT DEFAULT '', status TEXT NOT NULL DEFAULT 'pending',
+      period TEXT NOT NULL, created_at TEXT NOT NULL, confirmed_at TEXT DEFAULT '',
+      receipt_blob BLOB, receipt_name TEXT DEFAULT '', receipt_mime TEXT DEFAULT '', customer_note TEXT DEFAULT '',
+      UNIQUE(provider, provider_payment_id)
+    );
+    CREATE TABLE IF NOT EXISTS platform_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS tenant_telegram (
+      tenant_id TEXT PRIMARY KEY, bot_token_enc TEXT NOT NULL DEFAULT '', bot_username TEXT NOT NULL DEFAULT '',
+      admin_tg_id INTEGER NOT NULL DEFAULT 0, sex_group_id INTEGER NOT NULL DEFAULT 0,
+      catalog_group_id INTEGER NOT NULL DEFAULT 0, enabled INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL DEFAULT ''
+    );
+  ''')
+  # Eski platforma bazalarini ma'lumotni o'chirmasdan kengaytirish.
+  tenant_cols = {r['name'] for r in conn.execute('PRAGMA table_info(tenants)').fetchall()}
+  if 'subscription_expires_at' not in tenant_cols:
+    conn.execute("ALTER TABLE tenants ADD COLUMN subscription_expires_at TEXT NOT NULL DEFAULT ''")
+  payment_cols = {r['name'] for r in conn.execute('PRAGMA table_info(platform_payments)').fetchall()}
+  for col, definition in [('receipt_blob','BLOB'), ('receipt_name',"TEXT DEFAULT ''"),
+                          ('receipt_mime',"TEXT DEFAULT ''"), ('customer_note',"TEXT DEFAULT ''")]:
+    if col not in payment_cols:
+      conn.execute(f'ALTER TABLE platform_payments ADD COLUMN {col} {definition}')
+  for key,value in [('base_price','350000'),('included_agents','3'),('extra_agent_price','70000'),
+                    ('grace_days','3'),('bank_card',''),('bank_holder',''),('payment_note','')]:
+    conn.execute('INSERT OR IGNORE INTO platform_settings(key,value) VALUES(?,?)',(key,value))
+  # Mijoz kompaniya avtomatik yaratilmaydi; Xoji Aka egasi paneldan qo‘shadi.
+  conn.commit(); conn.close()
+
+
+def create_empty_tenant_database(tenant_id):
+  target=tenant_db_path(tenant_id)
+  if os.path.exists(target) and os.path.getsize(target)>0: raise FileExistsError('Bu kompaniya bazasi allaqachon mavjud.')
+  if not os.path.exists(DB_NAME) or os.path.getsize(DB_NAME)==0: raise RuntimeError('Asosiy sxema bazasi tayyor emas.')
+  src=sqlite3.connect(DB_NAME); dst=sqlite3.connect(target)
+  try:
+    objects=src.execute("SELECT type,name,sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' ORDER BY CASE type WHEN 'table' THEN 0 WHEN 'index' THEN 1 WHEN 'trigger' THEN 2 ELSE 3 END").fetchall()
+    for typ,name,sql in objects: dst.execute(sql)
+    dst.commit()
+    if dst.execute('PRAGMA integrity_check').fetchone()[0]!='ok': raise RuntimeError('Yangi DB tekshiruvdan o‘tmadi.')
+  finally: dst.close(); src.close()
+  return target
 
 
 def ensure_catalog_weight_column(conn):
@@ -178,9 +342,136 @@ def ensure_catalog_weight_column(conn):
     app.logger.exception('Katalog og‘irligi ustunini tekshirishda xato')
 
 
+def bot_state_key(user_id):
+  return (_current_tenant_id(), int(user_id))
+
+def _current_tenant_id():
+  try:
+    if has_request_context() and session.get('tenant_id'):
+      return str(session.get('tenant_id'))
+  except Exception:
+    pass
+  return str(getattr(_bot_context, 'tenant_id', '') or '')
+
+def _tenant_telegram_row(tenant_id=None):
+  tid = tenant_id or _current_tenant_id()
+  if not tid:
+    return None
+  try:
+    pc = get_platform_connection()
+    row = pc.execute('SELECT * FROM tenant_telegram WHERE tenant_id=?', (tid,)).fetchone()
+    pc.close()
+    return row
+  except Exception:
+    return None
+
+def get_tenant_admin_id():
+  row = _tenant_telegram_row()
+  try:
+    value = int(row['admin_tg_id'] or 0) if row else 0
+    return value or ADMIN_ID
+  except Exception:
+    return ADMIN_ID
+
+def get_tenant_group_id(which='sex'):
+  row = _tenant_telegram_row()
+  if not row:
+    return 0
+  try:
+    return int(row['catalog_group_id'] or 0) if which == 'catalog' else int(row['sex_group_id'] or 0)
+  except Exception:
+    return 0
+
+def _telegram_fernet():
+  from cryptography.fernet import Fernet
+  secret = (os.environ.get('XOJI_BOT_ENCRYPTION_KEY') or os.environ.get('FLASK_SECRET_KEY') or '').encode('utf-8')
+  if len(secret) < 16:
+    raise RuntimeError('Bot tokenini saqlash uchun Render’da doimiy FLASK_SECRET_KEY (yoki XA_SALES_BOT_ENCRYPTION_KEY) kiriting.')
+  key = base64.urlsafe_b64encode(hashlib.sha256(b'XA-SALES-TENANT-BOT-v1:' + secret).digest())
+  return Fernet(key)
+
+def _encrypt_bot_token(token):
+  return _telegram_fernet().encrypt(token.encode('utf-8')).decode('ascii')
+
+def _decrypt_bot_token(ciphertext):
+  return _telegram_fernet().decrypt(ciphertext.encode('ascii')).decode('utf-8')
+
+def _scoped_telegram_handler(callback, tenant_id, real_bot):
+  def wrapped(*args, **kwargs):
+    old_bot = getattr(_bot_context, 'bot', None)
+    old_tenant = getattr(_bot_context, 'tenant_id', None)
+    _bot_context.bot = real_bot
+    _bot_context.tenant_id = tenant_id
+    try:
+      if not xa_active(xa_tenant(tenant_id)) or 'telegram' not in xa_modules(xa_tenant(tenant_id)): return None
+      return callback(*args, **kwargs)
+    finally:
+      _bot_context.bot = old_bot
+      _bot_context.tenant_id = old_tenant
+  wrapped.__name__ = getattr(callback, '__name__', 'tenant_handler')
+  return wrapped
+
+def _register_tenant_bot_handlers(real_bot, tenant_id):
+  for item in list(getattr(_telegram_decorators, 'message_handlers', []) or []):
+    callback = item.get('function')
+    filters = dict(item.get('filters') or {})
+    if callable(filters.get('func')):
+      filters['func'] = _scoped_telegram_handler(filters['func'], tenant_id, real_bot)
+    if callback:
+      real_bot.register_message_handler(_scoped_telegram_handler(callback, tenant_id, real_bot), **filters)
+  for item in list(getattr(_telegram_decorators, 'callback_query_handlers', []) or []):
+    callback = item.get('function')
+    filters = dict(item.get('filters') or {})
+    if callable(filters.get('func')):
+      filters['func'] = _scoped_telegram_handler(filters['func'], tenant_id, real_bot)
+    if callback:
+      real_bot.register_callback_query_handler(_scoped_telegram_handler(callback, tenant_id, real_bot), **filters)
+
+def stop_tenant_bot(tenant_id):
+  with _bot_manager_lock:
+    event = _tenant_bot_stop_events.get(tenant_id)
+    real_bot = _tenant_bots.get(tenant_id)
+    thread = _tenant_bot_threads.get(tenant_id)
+    if event:
+      event.set()
+    if real_bot:
+      try: real_bot.stop_polling()
+      except Exception: pass
+    _tenant_bots.pop(tenant_id, None)
+    _tenant_bot_stop_events.pop(tenant_id, None)
+    if thread and thread.is_alive() and thread is not threading.current_thread():
+      thread.join(timeout=3)
+    _tenant_bot_threads.pop(tenant_id, None)
+
+def _xoji_webhook_secret():
+  secret=os.environ.get('XOJI_WEBHOOK_SECRET','')
+  if not re.fullmatch(r'[A-Za-z0-9_-]{32,256}',secret):
+    raise RuntimeError('XOJI_WEBHOOK_SECRET 32–256 ta harf/raqam bo‘lishi kerak')
+  return secret
+
+def start_tenant_bot(tenant_id, token):
+  if tenant_id!=XOJI_TENANT: raise ValueError('Tenant')
+  secret=_xoji_webhook_secret()
+  real_bot=telebot.TeleBot(token,threaded=False)
+  _register_tenant_bot_handlers(real_bot,tenant_id)
+  _xa_settings_telegram_call(token,'setWebhook',{'url':WEB_BASE_URL+'/telegram-webhook','secret_token':secret,'max_connections':1})
+  with _bot_manager_lock: _tenant_bots[tenant_id]=real_bot
+  return real_bot
+
+def start_saved_tenant_bots():
+  try:
+    pc = get_platform_connection()
+    rows = pc.execute("SELECT tenant_id,bot_token_enc FROM tenant_telegram WHERE enabled=1 AND LENGTH(bot_token_enc)>0").fetchall()
+    pc.close()
+    for row in rows:
+      try: start_tenant_bot(row['tenant_id'], _decrypt_bot_token(row['bot_token_enc']))
+      except Exception: app.logger.exception('Tenant botni tiklashda xato: %s', row['tenant_id'])
+  except Exception:
+    app.logger.exception('Saqlangan tenant botlarini ishga tushirishda xato')
+
 def is_admin_tg(tg_id):
   try:
-    if int(tg_id) == ADMIN_ID:
+    if int(tg_id) == get_tenant_admin_id():
       return True
     conn = get_db_connection()
     row = conn.execute('SELECT role FROM users WHERE tg_id = ?', (int(tg_id),)).fetchone()
@@ -279,40 +570,56 @@ def _web_link_secret():
 
 
 def make_staff_web_url(tg_id):
-  """Telegram ID uchun 15 daqiqalik imzolangan xodim havolasi."""
+  """Tenant va Telegram ID ga bog‘langan, 15 daqiqalik imzolangan xodim havolasi."""
   ts = int(time.time())
-  raw = f'{int(tg_id)}:{ts}'.encode('utf-8')
+  tenant_id = _current_tenant_id()
+  raw = f'{tenant_id}:{int(tg_id)}:{ts}'.encode('utf-8')
   sig = hmac.new(_web_link_secret(), raw, hashlib.sha256).hexdigest()
-  # Agent uchun mavjud buyurtma kiritish sahifasi; boshqa rollar uchun rolga mos kabinet.
   try:
     _c = get_db_connection()
     _u = _c.execute('SELECT role FROM users WHERE tg_id = ?', (int(tg_id),)).fetchone()
     _c.close()
-    # Rol katta-kichik harf yoki ortiqcha bo'shliqlar bilan yozilgan bo'lsa ham aniqlansin.
     _role = ((_u['role'] or '').strip().casefold()) if _u else ''
   except Exception:
     _role = ''
   _path = 'agent_app' if ('agent' in _role and 'admin' not in _role) else 'staff_app'
-  return f'{WEB_BASE_URL}/{_path}/{int(tg_id)}?{urlencode({"ts": ts, "sig": sig})}'
-
+  return f'{WEB_BASE_URL}/{_path}/{int(tg_id)}?{urlencode({"tenant": tenant_id, "ts": ts, "sig": sig})}'
 
 
 def make_agent_catalog_url(tg_id):
-  """Agent katalogi uchun qisqa muddatli imzolangan Web App havolasi."""
+  """Agent katalogi uchun tenantga bog‘langan qisqa muddatli Web App havolasi."""
   ts = int(time.time())
-  raw = f'{int(tg_id)}:{ts}'.encode('utf-8')
+  tenant_id = _current_tenant_id()
+  raw = f'{tenant_id}:{int(tg_id)}:{ts}'.encode('utf-8')
   sig = hmac.new(_web_link_secret(), raw, hashlib.sha256).hexdigest()
-  return f'{WEB_BASE_URL}/agent_catalog/{int(tg_id)}?{urlencode({"ts": ts, "sig": sig})}'
+  return f'{WEB_BASE_URL}/agent_catalog/{int(tg_id)}?{urlencode({"tenant": tenant_id, "ts": ts, "sig": sig})}'
 
 
 def verify_staff_link(tg_id):
+  """Havolani tekshiradi va shu so‘rov uchun tegishli tenant sessiyasini o‘rnatadi."""
   try:
+    tenant_id = (request.args.get('tenant') or '').strip()
     ts = int(request.args.get('ts', '0'))
     sig = request.args.get('sig', '')
-    if not sig or abs(int(time.time()) - ts) > 900:
+    if not tenant_id or not sig or abs(int(time.time()) - ts) > 900:
       return False
-    expected = hmac.new(_web_link_secret(), f'{int(tg_id)}:{ts}'.encode('utf-8'), hashlib.sha256).hexdigest()
-    return hmac.compare_digest(sig, expected)
+    expected = hmac.new(_web_link_secret(), f'{tenant_id}:{int(tg_id)}:{ts}'.encode('utf-8'), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(sig, expected):
+      return False
+    pc = get_platform_connection()
+    tenant = pc.execute('SELECT status,subscription_expires_at FROM tenants WHERE id=?', (tenant_id,)).fetchone()
+    pc.close()
+    if not tenant or tenant['status'] != 'active':
+      return False
+    expiry = (tenant['subscription_expires_at'] or '').strip()
+    if expiry and expiry < datetime.now().strftime('%Y-%m-%d'):
+      return False
+    if session.get('logged_in') and session.get('tenant_id') != tenant_id:
+      session.clear()
+    if session.get('xa_owner') and session.get('tenant_id') != tenant_id:
+      session.clear()
+    session['tenant_id'] = tenant_id
+    return True
   except Exception:
     return False
 
@@ -323,7 +630,7 @@ def verify_staff_link(tg_id):
 SUPABASE_URL = (os.environ.get('SUPABASE_URL') or '').strip().rstrip('/')
 SUPABASE_SERVICE_ROLE_KEY = (os.environ.get('SUPABASE_SERVICE_ROLE_KEY') or '').strip()
 SUPABASE_BUCKET = (os.environ.get('SUPABASE_BUCKET') or 'xoji-aka-backups').strip()
-SUPABASE_DB_OBJECT = 'xoji_aka_factory.db'
+SUPABASE_DB_OBJECT = 'xoji-aka-clone-v1/schema-template.db'
 _db_backup_lock = threading.Lock()
 
 
@@ -340,6 +647,198 @@ def _supabase_headers(content_type='application/octet-stream'):
     'x-upsert': 'true',
   }
 
+
+def _supabase_object_url(object_name):
+  from urllib.parse import quote
+  return f"{SUPABASE_URL}/storage/v1/object/{quote(SUPABASE_BUCKET, safe='')}/{quote(object_name, safe='/')}"
+
+
+def _cloud_object_missing(exc):
+  import json
+  try:
+    body=json.loads(exc.read(16384).decode('utf-8'))
+    message=str(body.get('message','')).strip().lower()
+    error=str(body.get('error','')).strip().lower()
+    app.logger.warning('Supabase GET HTTP %s; error=%s; message=%s', exc.code, error[:100], message[:250])
+    return exc.code in (400,404) and (message in ('object not found','the object was not found') or error in ('nosuchkey','objectnotfound'))
+  except Exception:
+    return False
+
+
+def _cloud_platform_absent():
+  # GET 400 alone is not proof of absence. Verify through authenticated Storage list.
+  import json
+  from urllib.parse import quote
+  url=f"{SUPABASE_URL}/storage/v1/object/list/{quote(SUPABASE_BUCKET,safe='')}"
+  headers=_supabase_headers('application/json'); headers.pop('x-upsert',None)
+  payload=json.dumps({'prefix':'xoji-aka-clone-v1','search':'platform.db','limit':100,'offset':0}).encode()
+  req=urllib.request.Request(url,data=payload,headers=headers,method='POST')
+  try:
+    with urllib.request.urlopen(req,timeout=30) as response:
+      rows=json.loads(response.read())
+  except urllib.error.HTTPError as exc:
+    _cloud_object_missing(exc)
+    raise RuntimeError('Supabase Storage list failed; check URL, key and bucket') from exc
+  if not isinstance(rows,list) or any(not isinstance(r,dict) or 'name' not in r for r in rows) or len(rows)>=100:
+    raise RuntimeError('Supabase Storage list response could not be verified')
+  return not any(r['name']=='platform.db' for r in rows)
+
+def _restore_named_database(object_name, target_path):
+  if not (SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY) or (os.path.exists(target_path) and os.path.getsize(target_path)>0):
+    return False
+  os.makedirs(os.path.dirname(os.path.abspath(target_path)),exist_ok=True)
+  tmp=target_path+'.restore.tmp'
+  try:
+    req=urllib.request.Request(_supabase_object_url(object_name),headers=_supabase_headers(),method='GET')
+    with urllib.request.urlopen(req,timeout=60) as response: data=response.read()
+    if not data: raise RuntimeError('Cloud DB is empty')
+    with open(tmp,'wb') as f: f.write(data)
+    check=sqlite3.connect(tmp)
+    try:
+      if check.execute('PRAGMA integrity_check').fetchone()[0]!='ok': raise RuntimeError('Cloud DB integrity check failed')
+    finally: check.close()
+    os.replace(tmp,target_path); app.logger.info('Cloud DB restored: %s',object_name); return True
+  except urllib.error.HTTPError as exc:
+    missing=_cloud_object_missing(exc)
+    if object_name=='xoji-aka-clone-v1/platform.db' and exc.code in (400,404):
+      missing=_cloud_platform_absent()
+    if missing:
+      app.logger.info('Cloud object not found: %s',object_name)
+      return False
+    app.logger.error('Cloud restore HTTP %s: %s; check Supabase URL, bucket and permissions',exc.code,object_name)
+    raise
+  except Exception: app.logger.exception('Cloud restore failed: %s',object_name); raise
+  finally:
+    try:
+      if os.path.exists(tmp): os.remove(tmp)
+    except OSError: pass
+
+
+def restore_platform_and_tenants_from_cloud():
+  # Avval markaziy reyestr, keyin uning ro‘yxatidagi tenant bazalari tiklanadi.
+  _restore_named_database('xoji-aka-clone-v1/platform.db',PLATFORM_DB_NAME)
+  if os.path.exists(PLATFORM_DB_NAME):
+    try:
+      pc=get_platform_connection(); tenants=pc.execute('SELECT id FROM tenants').fetchall(); pc.close()
+      for row in tenants:
+        tid=row['id']
+        path=tenant_db_path(tid)
+        _restore_named_database(f'xoji-aka-clone-v1/tenants/{tid}.db',path)
+        if not os.path.isfile(path) or os.path.getsize(path)==0:
+          raise RuntimeError(f'Registered tenant database missing: {tid}; backup blocked')
+    except Exception: app.logger.exception('Tenant bazalarini cloud restore qilishda xato'); raise
+
+
+_xa_cloud_lock = threading.Lock()
+# Fingerprints belong to the last successful upload, not the last attempt.
+_xa_backup_hashes = {}
+def _xoji_load_hashes():
+  import json
+  try:
+    with open(os.path.join(DATA_DIR, 'uploaded-hashes.json')) as f: return json.load(f)
+  except (OSError, ValueError): return {}
+
+def _xoji_save_hashes(values):
+  import json
+  path=os.path.join(DATA_DIR,'uploaded-hashes.json')
+  tmp=path+'.tmp'
+  with open(tmp,'w') as f: json.dump(values,f)
+  os.replace(tmp,path)
+
+
+def business_backup_signature(path):
+  """Hash logical business data, not SQLite page bytes or audit-only writes."""
+  from pathlib import Path
+  digest=hashlib.sha256()
+  conn=sqlite3.connect(Path(path).resolve().as_uri()+'?mode=ro',uri=True,timeout=30)
+  try:
+    schema=conn.execute("SELECT type,name,tbl_name,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name").fetchall()
+    digest.update(repr(schema).encode('utf-8'))
+    for kind,name,_,_ in schema:
+      if kind!='table' or name in ('audit_log','sqlite_sequence'):
+        continue
+      table='"'+name.replace('"','""')+'"'
+      digest.update(repr(name).encode('utf-8'))
+      for row in sorted(repr(tuple(r)) for r in conn.execute('SELECT * FROM '+table)):
+        digest.update(row.encode('utf-8'))
+        digest.update(b'\n')
+    return 'business-v1:'+digest.hexdigest()
+  finally:
+    conn.close()
+
+
+def _xa_snapshot_payload(source_path):
+  import tempfile
+  if not os.path.isfile(source_path) or os.path.getsize(source_path)==0:
+    raise RuntimeError('Backup source missing: '+source_path)
+  fd,tmp=tempfile.mkstemp(suffix='.db')
+  os.close(fd)
+  try:
+    src=sqlite3.connect(source_path,timeout=30)
+    try:
+      dst=sqlite3.connect(tmp,timeout=30)
+      try: src.backup(dst)
+      finally: dst.close()
+    finally: src.close()
+    check=sqlite3.connect(tmp)
+    try:
+      if check.execute('PRAGMA integrity_check').fetchone()[0]!='ok':
+        raise RuntimeError('Backup integrity check failed')
+    finally: check.close()
+    signature=business_backup_signature(tmp)
+    with open(tmp,'rb') as f: return f.read(),signature
+  finally:
+    try: os.remove(tmp)
+    except OSError: pass
+
+
+def _xa_upload_changed(object_name, source_path, force=False):
+  payload,digest=_xa_snapshot_payload(source_path)
+  if not force and _xa_backup_hashes.get(object_name)==digest:
+    return 0
+  req=urllib.request.Request(_supabase_object_url(object_name),data=payload,headers=_supabase_headers(),method='POST')
+  with urllib.request.urlopen(req,timeout=90) as response: response.read()
+  _xa_backup_hashes[object_name]=digest
+  _xoji_save_hashes(_xa_backup_hashes)
+  app.logger.info('Cloud backup uploaded: %s (%d bayt)',object_name,len(payload))
+  return len(payload)
+
+
+def backup_platform_and_tenants(force=False):
+  import fcntl
+  with _xa_cloud_lock, open(os.path.join(DATA_DIR,'backup.lock'),'a') as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    _xa_backup_hashes.clear()
+    _xa_backup_hashes.update(_xoji_load_hashes())
+    return _backup_platform_and_tenants_locked(force)
+
+
+def _backup_platform_and_tenants_locked(force=False):
+  if not (SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY): return False
+  ok=True
+  uploaded=0
+  files=[]
+  try:
+    pc=get_platform_connection()
+    try: ids=[r['id'] for r in pc.execute('SELECT id FROM tenants').fetchall()]
+    finally: pc.close()
+    files=[(f'xoji-aka-clone-v1/tenants/{tid}.db',tenant_db_path(tid)) for tid in ids]
+  except Exception:
+    app.logger.exception('Tenant backup list failed'); ok=False
+  # Tenant files first, registry last; do not publish a registry with missing tenant backups.
+  files.append((SUPABASE_DB_OBJECT,DB_NAME))
+  for object_name,source_path in files:
+    try: uploaded+=_xa_upload_changed(object_name,source_path,force)
+    except Exception:
+      app.logger.exception('Cloud backup failed: %s',object_name); ok=False
+  if ok:
+    try: uploaded+=_xa_upload_changed('xoji-aka-clone-v1/platform.db',PLATFORM_DB_NAME,force)
+    except Exception:
+      app.logger.exception('Platform cloud backup failed'); ok=False
+  _v8_health['backup']='OK' if ok else 'XATO'
+  if ok and uploaded: _v8_health['backup_at']=datetime.now().isoformat(timespec='seconds')
+  if uploaded: app.logger.info('Cloud backup cycle: %d bayt uploaded',uploaded)
+  return ok
 
 def restore_database_from_cloud():
   """Mahalliy DB yo‘q bo‘lsa, oxirgi bulut nusxasini xavfsiz tiklaydi."""
@@ -384,119 +883,37 @@ def restore_database_from_cloud():
     except OSError: pass
 
 
-
-def business_backup_signature(path):
-    from pathlib import Path
-
-    digest = hashlib.sha256()
-    conn = sqlite3.connect(
-        Path(path).resolve().as_uri() + "?mode=ro",
-        uri=True
-    )
-
-    try:
-        schema = conn.execute(
-            "SELECT type, name, tbl_name, sql "
-            "FROM sqlite_master "
-            "WHERE name NOT LIKE 'sqlite_%' "
-            "ORDER BY type, name"
-        ).fetchall()
-
-        digest.update(repr(schema).encode("utf-8"))
-
-        for kind, name, _, _ in schema:
-            if kind != "table":
-                continue
-
-            if name in ("audit_log", "sqlite_sequence"):
-                continue
-
-            table = '"' + name.replace('"', '""') + '"'
-
-            digest.update(repr(name).encode("utf-8"))
-
-            rows = conn.execute(
-                "SELECT * FROM " + table
-            )
-
-            for row in sorted(
-                repr(tuple(r)) for r in rows
-            ):
-                digest.update(row.encode("utf-8"))
-                digest.update(b"\n")
-
-        return digest.hexdigest()
-    finally:
-        conn.close()
-
-
 def create_database_backup():
-  """SQLite backup API bilan izchil nusxa yaratadi va Supabase'ga yuklaydi."""
-  _db_backup_lock.acquire()
-  destination = None
-  lock_handle = None
+  """Check consistent snapshots; upload only changed databases."""
+  if not _db_backup_lock.acquire(blocking=False): return False
   try:
-    import fcntl
-    lock_handle = open(DB_NAME + '.backup.lock', 'a')
-    fcntl.flock(lock_handle, fcntl.LOCK_EX)
-    if not os.path.exists(DB_NAME) or os.path.getsize(DB_NAME) == 0:
-      app.logger.warning('DB fayli hali mavjud emas; zaxira olinmadi.')
-      return False
-    os.makedirs(BACKUP_DIR, exist_ok=True)
-    stamp = datetime.now().strftime('%Y%m%d_%H%M%S_%f')
-    destination = os.path.join(BACKUP_DIR, f'xoji_aka_factory_{stamp}.db')
-    source_conn = sqlite3.connect(DB_NAME, timeout=30)
-    target_conn = sqlite3.connect(destination)
-    try:
-      source_conn.backup(target_conn)
-    finally:
-      target_conn.close()
-      source_conn.close()
-    if SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY:
-      with open(destination, 'rb') as f:
-        payload = f.read()
-      signature = business_backup_signature(destination)
-      hash_file = DB_NAME + '.backup.business.sha256'
-      previous = ''
-      if os.path.exists(hash_file):
-        with open(hash_file, 'r') as f:
-          previous = f.read().strip()
-
-      if signature == previous:
-        os.remove(destination)
-        return True
-
-      req = urllib.request.Request(_supabase_storage_url(), data=payload, headers=_supabase_headers(), method='POST')
-      with urllib.request.urlopen(req, timeout=90) as response:
-        response.read()
-
-      with open(hash_file + '.tmp', 'w') as f:
-        f.write(signature)
-      os.replace(hash_file + '.tmp', hash_file)
-      app.logger.info('DB bulutga muvaffaqiyatli zaxiralandi (%s bayt).', len(payload))
-    else:
-      app.logger.warning('DB faqat vaqtinchalik lokal papkaga saqlandi; Supabase Environment sozlanmagan!')
-    backups = sorted([os.path.join(BACKUP_DIR, f) for f in os.listdir(BACKUP_DIR) if f.endswith('.db')], key=os.path.getmtime, reverse=True)
-    for old_path in backups[14:]:
-      try: os.remove(old_path)
-      except OSError: app.logger.exception('Eski lokal zaxirani o‘chirishda xato: %s', old_path)
-    return True
+    return backup_platform_and_tenants()
   except Exception:
     app.logger.exception('Avtomatik bulut DB zaxirasida xato')
     return False
   finally:
-    try:
-      if lock_handle is not None:
-        lock_handle.close()
-    finally:
-      _db_backup_lock.release()
+    _db_backup_lock.release()
 
+
+_backup_scheduler_lock = threading.Lock()
+_backup_scheduler_started = False
 
 def backup_scheduler():
-  # Har 5 daqiqada bulutga yangi nusxa; server uxlab qolsa, uyg‘onganda davom etadi.
+  # Gunicorn ostida ham har 5 daqiqada sxema, platforma va tenant nusxasi.
   while True:
-    time.sleep(5 * 60)
-    create_database_backup()
+    time.sleep(60)
+    try:
+      create_database_backup()
+    except Exception:
+      app.logger.exception('Rejali backup siklida xato')
+
+def start_backup_scheduler():
+  global _backup_scheduler_started
+  with _backup_scheduler_lock:
+    if _backup_scheduler_started:
+      return
+    _backup_scheduler_started = True
+    threading.Thread(target=backup_scheduler, daemon=True, name='xa-sales-cloud-backup').start()
 # ===== BULUT DB ZAXIRASI TUGADI =====
 
 
@@ -634,6 +1051,7 @@ def init_web_db():
       ("ALTER TABLE shops ADD COLUMN firm TEXT DEFAULT ''", "firm"),
       ("ALTER TABLE shops ADD COLUMN last_visit TEXT DEFAULT ''", "last_visit"),
       ("ALTER TABLE shops ADD COLUMN next_visit_date TEXT DEFAULT ''", "next_visit_date"),
+      ("ALTER TABLE users ADD COLUMN can_add_shop INTEGER NOT NULL DEFAULT 0", "can_add_shop"),
       ("ALTER TABLE users ADD COLUMN territory TEXT DEFAULT ''", "territory"),
       ("ALTER TABLE users ADD COLUMN salary_percent REAL DEFAULT 5", "salary_percent"),
       ("ALTER TABLE orders ADD COLUMN discount REAL DEFAULT 0", "discount"),
@@ -648,228 +1066,14 @@ def init_web_db():
     except:
       pass
 
-  cursor.execute(
-      "INSERT OR IGNORE INTO users (tg_id, name, phone, role) VALUES (?,"
-      " 'Admin', '', 'admin')",
-      (ADMIN_ID,),
-  )
-
-  initial_agents = [
-      (2101923750, "Qoraboyeva Charos", "+998940300206", "agent"),
-      (6431126337, "Asror", "+998912360777", "agent"),
-      (8241020136, "Qoraboyev Sirojiddin", "+998935075540", "agent"),
-      (6851851908, "SRJ", "+998975155540", "agent,admin"),
-  ]
-  for ag_id, ag_name, ag_phone, ag_role in initial_agents:
-    cursor.execute(
-        "INSERT OR IGNORE INTO users (tg_id, name, phone, role) VALUES (?, ?,"
-        " ?, ?)",
-        (ag_id, ag_name, ag_phone, ag_role),
-    )
-
-  initial_shops = [
-      # --- Dushanba ---
-      ('', 'Sherzod market', '', 'Termiz shahar', 'Uzgazoil qatori', 'Dushanba', 'Port va Senter'),
-      ('', 'Qayumov Kamol', '', 'Termiz shahar', 'Murch boboga yetmasdan', 'Dushanba', 'Port va Senter'),
-      ('', 'Akbar aka', '', 'Termiz shahar', 'Bekat murch bobo', 'Dushanba', 'Port va Senter'),
-      ('', 'Pub house', '', 'Termiz shahar', 'Pub house', 'Dushanba', 'Port va Senter'),
-      ('', 'Chapayev roparasi', '', 'Termiz shahar', 'Chapayev roparasi', 'Dushanba', 'Port va Senter'),
-      ('', 'Toshpoʻlat aka', '', 'Termiz shahar', 'Uchrashuv yoni', 'Dushanba', 'Port va Senter'),
-      ('', 'Abdulfayz bekat', '', 'Termiz shahar', '', 'Dushanba', 'Port va Senter'),
-      ('', 'Dilorom', '', 'Termiz shahar', 'Tutzor', 'Dushanba', 'Port va Senter'),
-      ('', '9-bekat', '', 'Termiz shahar', 'port', 'Dushanba', 'Port va Senter'),
-      ('', 'Joʻrabek aka', '', 'Termiz shahar', 'Anorcha tagi', 'Dushanba', 'Senter'),
-      ('', 'Bahor Market', '', 'Termiz tuman', '', 'Dushanba', 'PSKUL'),
-      ('', 'Baraka Market', '', 'Termiz tuman', '', 'Dushanba', 'PSKUL'),
-      ('', 'Farxod Market', '', 'Senter Kamaz', '', 'Dushanba', 'PSKUL'),
-      ('', 'Ariqcha Market', '', 'Senter Kamaz', '', 'Dushanba', 'PSKUL'),
-      ('', 'Xusan Parnik', '', 'Termiz tuman', '', 'Dushanba', 'PSKUL'),
-      ('', 'Beganchiyeva Gulbahor', '', 'Termiz tuman', '', 'Dushanba', 'PSKUL'),
-      ('', 'Safo Market', '', 'Termiz tuman', '', 'Dushanba', 'PSKUL'),
-      ('', 'Xolida Market', '', 'Limon', '', 'Dushanba', 'Limon'),
-      ('', 'Nodirov Mansur', '', 'Termiz shahar', 'Yoshar markazi yonboshi', 'Dushanba', 'Port va Senter'),
-      ('', 'Nazarova Nodira', '', 'Termiz shahar', 'SOHIL MED TEXNIKUM TOGRISI', 'Dushanba', 'Port va Senter'),
-      ('', 'Aziza opa', '', 'Termiz shahar', 'Nargiza opa sinlisi', 'Dushanba', 'Port va Senter'),
-      ('', '5x5 market', '', 'Termiz shahar', 'Tadjikiskiy', 'Dushanba', 'Port va Senter'),
-      ('', 'BEXRUZ OMAD NUR', '', 'Termiz shahar', 'Otan polvon yoni', 'Dushanba', 'Port va Senter'),
-      ('', 'Abdujabbor Market', '', 'Termiz shahar', 'Senter bozor yonboshi', 'Dushanba', 'Port va Senter'),
-      ('', 'Salmon nondog bekat', '', 'Termiz shahar', 'viloyat sudi orqasi', 'Dushanba', 'Port va Senter'),
-      ('', 'Aznaf market', '', 'Termiz shahar', 'avtosalon roparasi', 'Dushanba', 'Port va Senter'),
-      ('', 'Sher namuna', '', 'Termiz tuman', 'Senter kamaz', 'Dushanba', 'PSKUL'),
-      ('', 'limon 1-bekat', '', 'Termiz tuman', 'Limon', 'Dushanba', 'PSKUL'),
-      ('', 'limon oxirgi dokon', '', 'Termiz tuman', 'Limon', 'Dushanba', 'PSKUL'),
-      ('', 'Baratova Nodira', '', 'Termiz shahar', 'shahar sud roparasi', 'Dushanba', 'Port va Senter'),
-
-      # --- Seshanba ---
-      ('', 'Vohas', '', 'Termiz shahar', 'Vohas', 'Seshanba', 'Hokimiyat va 5-daha'),
-      ('', 'Oʻzbegim market', '', 'Termiz shahar', 'Davr bank yoni', 'Seshanba', 'Hokimiyat va 5-daha'),
-      ('', 'Pokiza market', '', 'Termiz shahar', 'Muz saroy yoni', 'Seshanba', 'Hokimiyat va 5-daha'),
-      ('', 'Soxibkor doʻstlik', '', 'Termiz shahar', 'Hokimiyat', 'Seshanba', 'Hokimiyat va 5-daha'),
-      ('', 'Feruza non sex', '', 'Termiz shahar', 'Nigoh non sexi yoni', 'Seshanba', 'Hokimiyat va 5-daha'),
-      ('', 'South brothers', '', 'Termiz shahar', 'Doktor A qatori', 'Seshanba', 'Hokimiyat va 5-daha'),
-      ('', 'Gulmira opa', '', 'Termiz shahar', 'Cola orqasi', 'Seshanba', 'Hokimiyat va 5-daha'),
-      ('', 'Taniqulov Oʻktam', '', 'Termiz shahar', 'Hokimiyat', 'Seshanba', 'Hokimiyat va 5-daha'),
-      ('', 'Abdulloh market', '', 'Termiz shahar', 'Feredun café', 'Seshanba', 'Hokimiyat va 5-daha'),
-      ('', '23-market', '', 'Termiz shahar', '23-sartarosh yoni', 'Seshanba', 'Hokimiyat va 5-daha'),
-      ('', 'Abrayev Oral Market', '', 'Termiz shahar', '5-daha doktar A', 'Seshanba', 'Hokimiyat va 5-daha'),
-      ('', 'Roziyev Ismoil', '', 'Termiz shahar', 'Doktor A yoni', 'Seshanba', 'Hokimiyat va 5-daha'),
-      ('', 'Talaba Market', '', 'Termiz shahar', 'TerDU', 'Seshanba', 'Hokimiyat va 5-daha'),
-      ('', 'Abror aka Market', '', 'Termiz shahar', 'Gulom Muhammad', 'Seshanba', 'Hokimiyat va 5-daha'),
-      ('', 'Amin market', '', 'Termiz shahar', 'cola orqasi', 'Seshanba', 'Hokimiyat va 5-daha'),
-      ('', 'Nyatloshka market', '', 'Termiz shahar', 'naytloshka yoni', 'Seshanba', 'Hokimiyat va 5-daha'),
-      ('', 'Shaxzod aka market', '', 'Termiz shahar', 'Azizbek restorani yoni', 'Seshanba', 'Hokimiyat va 5-daha'),
-
-      # --- Chorshanba ---
-      ('', 'Muxlis Market', '', 'Termiz shahar', 'Movaro', 'Chorshanba', 'Movaro va Yashil Dunyo'),
-      ('', 'Anjir Market', '', 'Termiz shahar', 'Movaro', 'Chorshanba', 'Movaro va Yashil Dunyo'),
-      ('', 'Abbos market', '', 'Termiz shahar', 'Yashil dunyo', 'Chorshanba', 'Movaro va Yashil Dunyo'),
-      ('', 'Dilya opa', '', 'Termiz shahar', 'Yashil dunyo', 'Chorshanba', 'Movaro va Yashil Dunyo'),
-      ('', 'Sanjar aka', '', 'Termiz shahar', 'Yashil dunyo', 'Chorshanba', 'Movaro va Yashil Dunyo'),
-      ('', 'Nur market', '', 'Termiz shahar', 'Yashil dunyo', 'Chorshanba', 'Movaro va Yashil Dunyo'),
-      ('', '547 market', '', 'Termiz shahar', 'Yashil dunyo', 'Chorshanba', 'Movaro va Yashil Dunyo'),
-      ('', 'Shox market', '', 'Termiz shahar', 'Yashil dunyo', 'Chorshanba', 'Movaro va Yashil Dunyo'),
-      ('', 'Makro market', '', 'Termiz shahar', 'Yashil dunyo', 'Chorshanba', 'Movaro'),
-      ('', 'Boybutayeva Muqaddas', '', 'Termiz shahar', 'Yashil dunyo', 'Chorshanba', 'Movaro va Yashil Dunyo'),
-      ('', 'Xusan bobo market', '', 'Termiz shahar', 'Yashil dunyo', 'Chorshanba', 'Movaro va Yashil Dunyo'),
-      ('', 'Fresh market umid aka', '', 'Termiz shahar', 'Movaro', 'Chorshanba', 'Movaro'),
-      ('', '7Я Market', '', 'Termiz shahar', 'indenim', 'Chorshanba', 'Movaro va Yashil Dunyo'),
-      ('', 'Jahon Market', '', 'Termiz shahar', 'indenim', 'Chorshanba', 'Movaro va Yashil Dunyo'),
-      ('', 'Safarova Rano', '', 'Termiz shahar', 'indenim', 'Chorshanba', 'Movaro va Yashil Dunyo'),
-      ('', 'Abidov Jamshid', '', 'Termiz shahar', 'Yashil dunyo Tisu yoni', 'Chorshanba', 'Movaro va Yashil Dunyo'),
-      ('', 'NORMAMATOV BAHODIR', '', 'Termiz shahar', 'YEVRO MARTDAN KEYINGI', 'Chorshanba', 'Movaro va Yashil Dunyo'),
-      ('', 'Sveta opa', '', 'Termiz shahar', 'Yashil dunyo', 'Chorshanba', 'Movaro va Yashil Dunyo'),
-      ('', '1-dokon', '', 'Termiz shahar', 'Yashil dunyo', 'Chorshanba', 'Movaro va Yashil Dunyo'),
-      ('', '777 market', '', 'Termiz shahar', 'Movaro', 'Chorshanba', 'Movaro'),
-      ('', 'Yodgorov Abduhakim', '', 'Termiz shahar', 'Yashil dunyo ichi', 'Chorshanba', 'Movaro va Yashil Dunyo'),
-      ('', 'Malikov Eldor', '', 'Termiz shahar', 'Movaro', 'Chorshanba', 'Movaro va Yashil Dunyo'),
-      ('', 'Alisherbek Xoltora', '', 'Termiz shahar', 'Tisuga yetmay', 'Chorshanba', 'Movaro va Yashil Dunyo'),
-      ('', 'Sevimli market', '', 'Termiz shahar', 'Yashil dunyo', 'Chorshanba', 'Movaro va Yashil Dunyo'),
-      ('', 'Botir game club', '', 'Termiz shahar', 'Yashil dunyo', 'Chorshanba', 'Movaro va Yashil Dunyo'),
-
-      # --- Payshanba ---
-      ('', 'Pul hokim', '', 'Termiz shahar', 'Adliya yoʻli', 'Payshanba', '16-daha'),
-      ('', 'Hoji ona market', '', 'Termiz shahar', 'Med yoni', 'Payshanba', '16-daha'),
-      ('', 'Chinor market', '', 'Termiz shahar', 'Med yoni', 'Payshanba', '16-daha'),
-      ('', '16 market', '', 'Termiz shahar', 'Begoyim roʻparasi', 'Payshanba', '16-daha'),
-      ('YALKAPOVA DILAFRUZ', 'Lada yoni', '', 'Termiz shahar', 'Lada yoni', 'Payshanba', '16-daha'),
-      ('', 'Alibek aka', '', 'Termiz shahar', 'Sohil pastlik', 'Payshanba', '16-daha'),
-      ('', '4 aka-uka', '', 'Termiz shahar', 'sohil', 'Payshanba', '16-daha'),
-      ('', 'Rayxon opa sohil', '', 'Termiz shahar', 'Guliston ma-si', 'Payshanba', '16-daha'),
-      ('', 'Muhabbat opa', '', 'Termiz shahar', 'Boyqishloq', 'Payshanba', '16-daha'),
-      ('', 'Black bekat', '', 'Termiz shahar', 'texnikum yoni', 'Payshanba', '16-daha'),
-      ('', 'Xonadon Market', '', 'Termiz shahar', '16-daha', 'Payshanba', '16-daha'),
-      ('', 'Shuhrat aka', '', 'Termiz shahar', 'viloyat raddomi', 'Payshanba', '16-daha'),
-      ('', 'Jomiy bekat', '', 'Termiz shahar', 'Manguzar', 'Payshanba', '16-daha'),
-      ('', 'Mancho market', '', 'Termiz shahar', 'Bochka yoli', 'Payshanba', '16-daha'),
-
-      # --- Juma ---
-      ('', 'Moyka yoni', '', 'Termiz shahar', 'Moyka yoni', 'Juma', 'Yubileyniy'),
-      ('', 'Malika yoni optom', '', 'Termiz shahar', 'Malika yoni optom', 'Juma', 'Yubileyniy'),
-      ('', 'AR market', '', 'Termiz shahar', 'Abdurashid market', 'Juma', 'Yubileyniy'),
-      ('URALOV ZUHRIDDIN', 'HALOL MARKET', '', 'Termiz shahar', '23-dom', 'Juma', 'Yubileyniy'),
-      ('', 'Osiyo tagi', '', 'Termiz shahar', '', 'Juma', 'Yubileyniy'),
-      ('', 'Nigora opa', '', 'Termiz shahar', 'Eski pioner oldi', 'Juma', 'Yubileyniy'),
-      ('', 'Boriyev Fayzullo', '', 'Termiz shahar', 'Prezident maktab roparasi', 'Juma', 'Yubileyniy'),
-      ('', 'Sherbek aka/fresh M', '', 'Termiz shahar', 'Best roʻparasi', 'Juma', 'Yubileyniy'),
-      ('', 'Otabek aka', '', 'Termiz shahar', 'antena tagi', 'Juma', 'Yubileyniy'),
-      ('', 'Oʻzbegim market', '', 'Termiz shahar', 'Davr bank yoni', 'Juma', 'Yubileyniy'),
-      ('', 'Universal Market', '', 'Termiz shahar', 'Lola kafe yoni', 'Juma', 'Yubileyniy'),
-      ('', '878 Market', '', 'Termiz shahar', 'Kapalak domi roparasi', 'Juma', 'Yubileyniy'),
-      ('', 'Bobayorova Sayyora', '', 'Termiz shahar', '', 'Juma', 'Yubileyniy'),
-      ('Uralov Zuhriddin', 'Uralov zuhriddin', '', 'Termiz shahar', 'Yubileyniy lola', 'Juma', 'Yubileyniy'),
-      ('', 'Oila nur market', '', 'Termiz shahar', 'office market orqasi', 'Juma', 'Yubileyniy'),
-      ('', 'Hojanova Rano', '', 'Termiz shahar', 'Savhozniy', 'Juma', 'Yubileyniy'),
-      ('', 'Toyirova Nigora', '', 'Termiz shahar', 'Milliy gvardiya yoni', 'Juma', 'Yubileyniy'),
-      ('', 'Abdujalilov Rajabali', '', 'Termiz shahar', 'Shashlik city yoni', 'Juma', 'Yubileyniy'),
-      ('', '24/7 market', '', 'Termiz shahar', 'Best restorani', 'Juma', 'Yubileyniy'),
-      ('', 'Allaqulova Nargiza', '', 'Termiz shahar', 'Best restorani', 'Juma', 'Yubileyniy'),
-      ('', 'peshexod market', '', 'Termiz shahar', 'Best restorani', 'Juma', 'Yubileyniy'),
-      ('', 'Raddom market', '', 'Termiz shahar', 'sanat saroyi qatori', 'Juma', 'Yubileyniy'),
-      ('', 'Sanat saroyi market', '', 'Termiz shahar', 'sanat saroyi qatori', 'Juma', 'Yubileyniy'),
-
-      # --- Shanba ---
-      ('', 'Aka-Uka Market', '', 'Termiz shahar', 'Masjid yoni', 'Shanba', 'Avtokvokzal'),
-      ('', 'Oila Market', '', 'Termiz shahar', 'zilyonni yoʻli', 'Shanba', 'Avtokvokzal'),
-      ('', 'Boxo market', '', 'Termiz shahar', 'zilyonni yoʻli', 'Shanba', 'Avtokvokzal'),
-      ('', 'Otabek zapchast M', '', 'Termiz shahar', 'zilyonni yoʻli', 'Shanba', 'Avtokvokzal'),
-      ('', 'Maya market', '', 'Termiz shahar', 'Gostsatndart yoni', 'Shanba', 'Avtokvokzal'),
-      ('', 'Umida opa Turon', '', 'Termiz shahar', 'Mashhura yoʻli', 'Shanba', 'Avtokvokzal'),
-      ('', 'Darband city', '', 'Termiz shahar', 'Vokzal yoni', 'Shanba', 'Avtokvokzal'),
-      ('', 'Otajon market', '', 'Termiz shahar', 'Tisudan keyin', 'Shanba', 'Avtokvokzal'),
-      ('', 'Barakali market', '', 'Termiz shahar', 'Tisu yoni', 'Shanba', 'Avtokvokzal'),
-      ('', 'Termiz market', '', 'Termiz shahar', 'Tisu yoni', 'Shanba', 'Avtokvokzal'),
-      ('', 'Asilabonu', '', 'Termiz shahar', 'Boysun bekati yoni', 'Shanba', 'Avtokvokzal'),
-      ('', 'Norqulova Nargiza', '', 'Termiz shahar', 'Hayit ala uyi taraf', 'Shanba', 'Avtokvokzal'),
-      ('', 'Sherzod aka', '', 'Termiz shahar', 'Harbiy doʻkon', 'Shanba', 'Avtokvokzal'),
-      ('', 'Diyorova Muborak', '', 'Termiz shahar', 'Zagazerno', 'Shanba', 'Avtokvokzal'),
-      ('', 'Lokomativ market-depo', '', 'Termiz shahar', 'Zagazerno', 'Shanba', 'Avtokvokzal'),
-      ('', 'ALLAMURODOVA IQBOL', '', 'Termiz shahar', 'TURON MAHALLADAN KIRGANDA 100 METR TOGRIGA', 'Shanba', 'Avtokvokzal'),
-      ('', 'Crafers bekat', '', 'Termiz shahar', 'eski pioner roparasi', 'Shanba', 'Avtokvokzal'),
-      ('Madiyeva Iroda', 'MAdiyeva I market', '', 'Termiz shahar', 'avtovokzal litsey', 'Shanba', 'Avtokvokzal'),
-      ('', 'Yulduz bekat', '', 'Termiz shahar', 'shox bekat yoli', 'Shanba', 'Avtokvokzal'),
-      ('', 'Asl market', '', 'Termiz shahar', 'zelyonniy yoli', 'Shanba', 'Avtokvokzal'),
-      ('', 'Sevara xola', '', 'Termiz shahar', 'kia saloni orqasi', 'Shanba', 'Avtokvokzal'),
-      ('', 'Akbar aka alpomish', '', 'Termiz shahar', 'Alpomish stadioni yoni', 'Shanba', 'Avtokvokzal'),
-      ('', 'Beknazar savdo', '', 'Termiz shahar', 'Elektroset domi tagi', 'Shanba', 'Avtokvokzal'),
-  ]
-  for s_firm, s_name, s_phone, s_region, s_landmark, s_visit_days, s_territory in initial_shops:
-    cursor.execute(
-        """INSERT OR IGNORE INTO shops (firm, name, phone, debt, region, landmark, visit_days, territory) 
-             VALUES (?, ?, ?, 0, ?, ?, ?, ?)""",
-        (s_firm, s_name, s_phone, s_region, s_landmark, s_visit_days, s_territory),
-    )
-
-  initial_products = [
-      ('Pelmen /300 gr', 'Yarim Tayyor Mahsulotlari', 100, 6200, 14000.0, 14000.0, 5),
-      ('Pelmen /500 gr', 'Yarim Tayyor Mahsulotlari', 100, 9900, 24000.0, 24000.0, 5),
-      ('Pelmen rasepnoy /kg', 'Yarim Tayyor Mahsulotlari', 100, 19500, 46000.0, 46000.0, 5),
-      ('Teftel /300 gr', 'Yarim Tayyor Mahsulotlari', 100, 12000, 23000.0, 23000.0, 5),
-      ('Pelmen ossarti /500 gr', 'Yarim Tayyor Mahsulotlari', 100, 18000, 30000.0, 30000.0, 5),
-      ('Pelmen ossarti /300 gr', 'Yarim Tayyor Mahsulotlari', 100, 11500, 20000.0, 20000.0, 5),
-      ('Golubtsi /500 gr', 'Yarim Tayyor Mahsulotlari', 100, 14000, 25000.0, 25000.0, 5),
-      ('Tok doʻlma /300 gr', 'Yarim Tayyor Mahsulotlari', 100, 11000.0, 25000.0, 25000.0, 5),
-      ('Karam doʻlma /300 gr', 'Yarim Tayyor Mahsulotlari', 100, 11000.0, 25000.0, 25000.0, 5),
-      ('Somsa kesilgan /800 gr', 'Yarim Tayyor Mahsulotlari', 100, 6000.0, 17000.0, 17000.0, 5),
-      ('Oʻrama xamir', 'Yarim Tayyor Mahsulotlari', 100, 6000.0, 17000.0, 17000.0, 5),
-      ('KFC XA', 'Yarim Tayyor Mahsulotlari', 100.0, 15000, 30000.0, 30000.0, 5),
-      ('Osh masalliq 500 gr', 'Yarim Tayyor Mahsulotlari', 100, 6000.0, 13000.0, 13000.0, 5),
-      ('Osh masalliq 1 kg', 'Yarim Tayyor Mahsulotlari', 100, 7000.0, 15000.0, 15000.0, 5),
-      ('Lagʻmon', 'Yarim Tayyor Mahsulotlari', 0, 2000.0, 6000.0, 6000.0, 5),
-      ('Kotlet', 'Yarim Tayyor Mahsulotlari', 100, 11000.0, 25000.0, 25000.0, 5),
-      ('Lavash hamiri', 'Yarim Tayyor Mahsulotlari', 100, 3800.0, 7000.0, 7000.0, 5),
-      ('Manti hamiri', 'Yarim Tayyor Mahsulotlari', 100, 6000.0, 13000.0, 13000.0, 5),
-      ('Farsh', 'Yarim Tayyor Mahsulotlari', 100, 15500.0, 19500.0, 19500.0, 5),
-      ('Mirinda 250gr/30шт', 'Yaxna ichimliklari', 460, 7950.0, 9000.0, 9000.0, 3),
-      ('Mirinda 330gr/24шт', 'Yaxna ichimliklari', 408, 8800.0, 10000.0, 10000.0, 3),
-      ('Snikers/001/3kg', 'Afif shirinliklari', 100, 100500.0, 117000.0, 117000.0, 3),
-      ('Snikers oq/041/3kg', 'Afif shirinliklari', 100, 100500.0, 117000.0, 117000.0, 3),
-      ('Mini Rulet/002/3kg', 'Afif shirinliklari', 20, 105000.0, 120000.0, 120000.0, 3),
-      ('Yojik/003/2kg', 'Afif shirinliklari', 20, 67000.0, 84000.0, 84000.0, 3),
-      ('Dessert/007/2kg', 'Afif shirinliklari', 20, 71000.0, 86000.0, 86000.0, 3),
-      ('Pudra Palichka/013/2kg', 'Afif shirinliklari', 10, 49000.0, 60000.0, 60000.0, 3),
-      ('Pudra Kalso/014/2kg', 'Afif shirinliklari', 10, 49000.0, 60000.0, 60000.0, 3),
-      ('Ovsyanka pista/025/3kg', 'Afif shirinliklari', 10, 73500.0, 92000.0, 92000.0, 3),
-      ('Ovsyanka magiz/026/3kg', 'Afif shirinliklari', 10, 73500.0, 92000.0, 92000.0, 3),
-      ('Choko Ovsyanka/028/3kg', 'Afif shirinliklari', 10, 82500.0, 103000.0, 103000.0, 3),
-      ('Mazzarello/kg', 'Goʻsht va Sir mahsulotlari', 30, 50000.0, 60000.0, 60000.0, 3),
-      ('Sir arzon toʻrtburchak/kg', 'Goʻsht va Sir mahsulotlari', 31, 23000.0, 29000.0, 29000.0, 3),
-      ('Sir klassik kolbasniy/kg', 'Goʻsht va Sir mahsulotlari', 31, 23000.0, 29000.0, 29000.0, 3),
-      ('Indeyka original', 'Goʻsht va Sir mahsulotlari', 90, 36500.0, 44500.0, 44500.0, 3),
-      ('Indeyka delikates', 'Goʻsht va Sir mahsulotlari', 90, 36500.0, 44500.0, 44500.0, 3),
-      ('Sir Samarqand/kg', 'Goʻsht va Sir mahsulotlari', 10, 50000.0, 60000.0, 60000.0, 3),
-  ]
-  for p_name, p_cat, p_stock, p_cost, p_optom, p_chakana, p_percent in initial_products:
-    cursor.execute(
-        '''INSERT OR IGNORE INTO products (name, category, stock, cost_price, optom_price, chakana_price, agent_percent) 
-           VALUES (?, ?, ?, ?, ?, ?, ?)''',
-        (p_name, p_cat, p_stock, p_cost, p_optom, p_chakana, p_percent),
-    )
+  # Yangi kompaniya bo'sh ochiladi: admin, xodim, do'kon va mahsulotlar
+  # faqat kompaniya egasi/admini web dastur ichidan qo'shadi.
   ensure_business_plus_schema(conn)
   conn.commit()
   conn.close()
 
 def create_excel_invoice(
-    order_id, shop_name, agent_name, date_str, price_type, cart_items, comment=''
+    order_id, shop_name, agent_name, date_str, price_type, cart_items, comment='', discount=0, output_dir=None
 ):
   """A4 portretda yonma-yon joylashgan ikki bir xil nakladnoy nusxasi."""
   wb = Workbook()
@@ -894,7 +1098,7 @@ def create_excel_invoice(
   max_row = 1
   for start_col, end_col, copy_label in copies:
     ws.merge_cells(start_row=1, start_column=start_col, end_row=1, end_column=end_col)
-    title = ws.cell(row=1, column=start_col, value=f'XOJI AKA — NAKLADNOY #{order_id} ({copy_label})')
+    title = ws.cell(row=1, column=start_col, value=f'Xoji Aka — NAKLADNOY #{order_id} ({copy_label})')
     title.font = title_font
     title.alignment = Alignment(horizontal='center', vertical='center', wrap_text=True)
 
@@ -936,6 +1140,11 @@ def create_excel_invoice(
           cell.number_format = '#,##0'
       row_num += 1
 
+    if discount:
+      ws.cell(row=row_num,column=start_col+1,value='Chegirma')
+      ws.cell(row=row_num,column=start_col+4,value=discount)
+      row_num += 1
+      total_sum -= discount
     ws.merge_cells(start_row=row_num, start_column=start_col, end_row=row_num, end_column=start_col+3)
     total_label = ws.cell(row=row_num, column=start_col, value='ITOGO:')
     total_label.font = bold_font
@@ -980,8 +1189,70 @@ def create_excel_invoice(
   ws.sheet_properties.pageSetUpPr.autoPageBreaks = False
 
   file_name = f'Nakladnoy_{order_id}.xlsx'
+  if output_dir:
+    file_name = os.path.join(output_dir, file_name)
   wb.save(file_name)
   return file_name
+
+
+def _v8_queue_conn(tid):
+    path=tenant_db_path(tid)
+    if not os.path.isfile(path): raise RuntimeError('Tenant DB missing')
+    c=sqlite3.connect(path,timeout=30)
+    c.row_factory=sqlite3.Row
+    c.execute("CREATE TABLE IF NOT EXISTS xa_notify_queue (id INTEGER PRIMARY KEY, order_id INTEGER, payload TEXT NOT NULL, target INTEGER NOT NULL DEFAULT 0, part TEXT NOT NULL, status TEXT DEFAULT 'pending', attempts INTEGER DEFAULT 0, next_at REAL DEFAULT 0, error TEXT DEFAULT '', UNIQUE(order_id,target,part))")
+    return c
+
+_v8_notify_lock=threading.Lock()
+
+def notify_new_order(order_id, shop_name, agent_name, date_str, price_type, items, comment, total, discount=0, shop_info=None):
+    import json
+    tid=_current_tenant_id()
+    if not tid: app.logger.error('Notification tenant missing'); return
+    payload=json.dumps(dict(order_id=order_id,shop_name=shop_name,agent_name=agent_name,date_str=date_str,price_type=price_type,items=items,comment=comment,total=total,discount=discount,shop_info=shop_info or {}),ensure_ascii=False,default=str)
+    try:
+        with _v8_queue_conn(tid) as c:
+            c.execute("INSERT OR IGNORE INTO xa_notify_queue(order_id,payload,part) VALUES(?,?,'setup')",(order_id,payload))
+    except Exception: app.logger.exception('Notification queue write failed')
+
+def _v8_process_notifications(tid):
+    import json, tempfile
+    row=_tenant_telegram_row(tid)
+    with _v8_queue_conn(tid) as c:
+        jobs=c.execute("SELECT * FROM xa_notify_queue WHERE status='pending' AND next_at<=? ORDER BY id LIMIT 30",(time.time(),)).fetchall()
+        for j in jobs:
+            try:
+                if not row or not row['enabled']: raise RuntimeError('Bot sozlanmagan')
+                targets=list(dict.fromkeys(int(row[k]) for k in ('admin_tg_id','sex_group_id') if row[k]))
+                if not targets: raise RuntimeError('Chat ID sozlanmagan')
+                p=json.loads(j['payload']); oid=j['order_id']
+                if j['part']=='setup':
+                    info=p['shop_info']; msg='\n'.join([f'📝 YANGI BUYURTMA #{oid}',f"Do‘kon: {p['shop_name']}",f"Agent: {p['agent_name']}",f"Sana: {p['date_str']}",f"Orientir: {info.get('landmark') or '—'}",f"Telefon: {info.get('phone') or '—'}",f"Izoh: {p['comment']}",f"Jami: {p['total']}"]+[f"{i['name']} — {i['qty']} x {i['price']}" for i in p['items']])
+                    for target in targets:
+                        for pos in range(0,len(msg),3500):
+                            c.execute('INSERT OR IGNORE INTO xa_notify_queue(order_id,payload,target,part) VALUES(?,?,?,?)',(oid,json.dumps({'text':msg[pos:pos+3500]},ensure_ascii=False),target,'text:'+str(pos)))
+                        c.execute('INSERT OR IGNORE INTO xa_notify_queue(order_id,payload,target,part) VALUES(?,?,?,?)',(oid,j['payload'],target,'excel'))
+                else:
+                    real=_tenant_bots.get(tid) or telebot.TeleBot(_decrypt_bot_token(row['bot_token_enc']),threaded=False)
+                    if j['part'].startswith('text:'): real.send_message(j['target'],p['text'],parse_mode=None)
+                    else:
+                        with tempfile.TemporaryDirectory() as tmp:
+                            path=create_excel_invoice(oid,p['shop_name'],p['agent_name'],p['date_str'],p['price_type'],p['items'],p['comment'],discount=p['discount'],output_dir=tmp)
+                            with open(path,'rb') as doc: real.send_document(j['target'],doc,caption=f'📄 Nakladnoy #{oid}')
+                c.execute("UPDATE xa_notify_queue SET status='sent',error='' WHERE id=?",(j['id'],))
+            except Exception as exc:
+                c.execute('UPDATE xa_notify_queue SET attempts=attempts+1,next_at=?,error=? WHERE id=?',(time.time()+min(900,15*2**min(j['attempts'],6)),type(exc).__name__,j['id']))
+            c.commit()
+
+def _v8_notification_worker():
+    while True:
+        try:
+            with get_platform_connection() as c: ids=[r['id'] for r in c.execute('SELECT id FROM tenants')]
+            for tid in ids:
+                try: _v8_process_notifications(tid)
+                except Exception: app.logger.exception('Notification worker tenant failed: %s',tid)
+        except Exception: app.logger.exception('Notification worker failed')
+        time.sleep(10)
 
 
 def create_excel_sex_income(income_id, staff_name, date_str, cart_items):
@@ -1116,12 +1387,199 @@ def get_main_menu(role):
     )
     markup.row(types.KeyboardButton('🔄 Rolni almashtirish (Sex / Agent / Zavsklad / Ekspeditor)'))
   else:
-    markup.add(types.KeyboardButton("📝 Ro'yxatdan o'tish"))
+    markup.add(types.KeyboardButton("📝 Ro'yxatdan o'tish"), types.KeyboardButton("🏪 Men do‘konchiman"))
   return markup
+
+
+# Telegram-only customer ordering (tenant scoped)
+def xa_shop_schema(c):
+    c.execute('CREATE TABLE IF NOT EXISTS xa_tg_shops(tg_id INTEGER PRIMARY KEY,name TEXT,phone TEXT,shop_label TEXT,shop_id INTEGER,agent_id INTEGER,status TEXT NOT NULL DEFAULT "pending")')
+    c.execute('CREATE TABLE IF NOT EXISTS xa_tg_cart(tg_id INTEGER,pid INTEGER,qty REAL,PRIMARY KEY(tg_id,pid))')
+    c.execute('CREATE TABLE IF NOT EXISTS xa_tg_requests(id INTEGER PRIMARY KEY,tg_id INTEGER,shop_id INTEGER,agent_id INTEGER,items TEXT,status TEXT DEFAULT "pending",order_id INTEGER,created TEXT)')
+    c.commit()
+
+def xa_shop_menu():
+    k=types.ReplyKeyboardMarkup(resize_keyboard=True)
+    for x in ['🛍 Do‘kon katalogi','🧺 Savatcham','📨 Buyurtmani yuborish','📋 Do‘kon buyurtmalarim','💰 Qarzdorligim','☎️ Agentim']:
+        k.add(types.KeyboardButton(x))
+    return k
+
+def xa_shop_start(m):
+    if m.chat.type!='private': return False
+    c=get_db_connection()
+    try:
+        xa_shop_schema(c)
+        r=c.execute('SELECT * FROM xa_tg_shops WHERE tg_id=?',(m.from_user.id,)).fetchone()
+        if r:
+            bot.send_message(m.chat.id,'Do‘konchi kabineti' if r['status']=='active' else 'Holat: '+r['status'],reply_markup=xa_shop_menu() if r['status']=='active' else types.ReplyKeyboardRemove()); return True
+        return False
+    finally: c.close()
+
+@bot.message_handler(func=lambda m: m.text=='🏪 Men do‘konchiman')
+def xa_shop_register(m):
+    if m.chat.type!='private': return
+    if xa_shop_start(m): return
+    c=get_db_connection()
+    try:
+        if c.execute('SELECT 1 FROM users WHERE tg_id=?',(m.from_user.id,)).fetchone(): return bot.send_message(m.chat.id,'Xodim hisobi mavjud. Admin bilan bog‘laning.')
+    finally: c.close()
+    msg=bot.send_message(m.chat.id,'Ism, telefon va do‘kon nomini | bilan ajratib yozing. Masalan: Ali | +998901234567 | Market')
+    bot.register_next_step_handler(msg,xa_shop_register_save)
+
+def xa_shop_register_save(m):
+    if m.chat.type!='private': return
+    parts=(m.text or '').split('|')
+    if len(parts)!=3 or not all(x.strip() for x in parts) or not xa_phone_key(parts[1]): return bot.send_message(m.chat.id,'Ma’lumot xato. /start orqali qayta urinib ko‘ring.')
+    c=get_db_connection()
+    try:
+        xa_shop_schema(c)
+        if c.execute('SELECT 1 FROM users WHERE tg_id=?',(m.from_user.id,)).fetchone(): return
+        c.execute('INSERT OR IGNORE INTO xa_tg_shops(tg_id,name,phone,shop_label) VALUES(?,?,?,?)',(m.from_user.id,*[x.strip()[:150] for x in parts])); c.commit()
+    finally: c.close()
+    bot.send_message(m.chat.id,'So‘rov web adminga yuborildi. Tasdiqdan keyin /start bosing.')
+
+@bot.message_handler(func=lambda m: bool(m.text) and (m.text.startswith('/savatcha ') or m.text in ['🛍 Do‘kon katalogi','🧺 Savatcham','📨 Buyurtmani yuborish','📋 Do‘kon buyurtmalarim','💰 Qarzdorligim','☎️ Agentim']))
+def xa_shop_action(m):
+    if m.chat.type!='private': return
+    tid=getattr(_bot_context,'tenant_id',None)
+    if not tid or not {'clients','catalog','orders','inventory'}.issubset(xa_modules(xa_tenant(tid))): return
+    c=get_db_connection(); uid=m.from_user.id
+    try:
+        xa_shop_schema(c); c.execute('BEGIN IMMEDIATE')
+        a=c.execute('SELECT * FROM xa_tg_shops WHERE tg_id=? AND status="active"',(uid,)).fetchone()
+        if not a: return bot.send_message(m.chat.id,'Avval admin tasdig‘i kerak.')
+        sh=c.execute('SELECT * FROM shops WHERE id=?',(a['shop_id'],)).fetchone()
+        if not sh: return bot.send_message(m.chat.id,'Do‘kon biriktirilmagan.')
+        t=m.text
+        if t in ['🛍 Do‘kon katalogi','🧺 Savatcham','📨 Buyurtmani yuborish']:
+            mode='catalog' if t=='🛍 Do‘kon katalogi' else 'cart'
+            k=types.InlineKeyboardMarkup()
+            k.add(types.InlineKeyboardButton('🛒 Ochish',web_app=types.WebAppInfo(url=WEB_BASE_URL+'/tg-shop-catalog/'+tid+'?mode='+mode)))
+            c.commit()
+            return bot.send_message(m.chat.id,'Rasmli katalog yoki savatchani oching:',reply_markup=k)
+        elif t.startswith('/savatcha '):
+            try:
+                _,pid,q=t.split(); pid=int(pid); q=float(q)
+                if not math.isfinite(q) or not 0<=q<=1000000: raise ValueError()
+                p=c.execute('SELECT * FROM products WHERE id=?',(pid,)).fetchone()
+                if not p or q>p['stock']: raise ValueError()
+            except (ValueError,TypeError): return bot.send_message(m.chat.id,'Mahsulot yoki miqdor xato.')
+            if q: c.execute('INSERT INTO xa_tg_cart VALUES(?,?,?) ON CONFLICT(tg_id,pid) DO UPDATE SET qty=excluded.qty',(uid,pid,q))
+            else: c.execute('DELETE FROM xa_tg_cart WHERE tg_id=? AND pid=?',(uid,pid))
+            out='Savatcha yangilandi.'
+        elif t in ['🧺 Savatcham','📨 Buyurtmani yuborish']:
+            rows=c.execute('SELECT k.pid,k.qty,p.name,p.optom_price,p.stock FROM xa_tg_cart k LEFT JOIN products p ON p.id=k.pid WHERE k.tg_id=?',(uid,)).fetchall()
+            if not rows: return bot.send_message(m.chat.id,'Savatcha bo‘sh.')
+            if any(not p['name'] or p['qty']>p['stock'] for p in rows): return bot.send_message(m.chat.id,'Qoldiq o‘zgargan. Savatchani yangilang.')
+            if t=='🧺 Savatcham': out='\n'.join(f"{p['name']} × {p['qty']:g} = {p['qty']*p['optom_price']:,.0f}" for p in rows)+'\nJami: '+format(sum(p['qty']*p['optom_price'] for p in rows),',.0f')
+            else:
+                oid=c.execute('INSERT INTO xa_tg_requests(tg_id,shop_id,agent_id,items,created) VALUES(?,?,?,?,?)',(uid,sh['id'],a['agent_id'],json.dumps([dict(p) for p in rows]),datetime.now().isoformat(timespec='minutes'))).lastrowid
+                c.execute('DELETE FROM xa_tg_cart WHERE tg_id=?',(uid,)); out=f'So‘rov #{oid} yuborildi. Admin tasdig‘i kutilmoqda.'
+        elif t=='💰 Qarzdorligim': out=f"Qarzdorlik: {sh['debt']:,.0f} so‘m"
+        elif t=='☎️ Agentim':
+            u=c.execute('SELECT name,phone FROM users WHERE tg_id=?',(a['agent_id'],)).fetchone(); out=f"{u['name']} — {u['phone']}" if u else 'Agent biriktirilmagan.'
+        else:
+            rows=c.execute('SELECT r.id,r.status,o.status AS order_status FROM xa_tg_requests r LEFT JOIN orders o ON o.id=r.order_id WHERE r.tg_id=? ORDER BY r.id DESC LIMIT 20',(uid,)).fetchall(); out='\n'.join(f"#{r['id']} — {r['order_status'] or r['status']}" for r in rows) or 'Buyurtma yo‘q.'
+        c.commit(); bot.send_message(m.chat.id,out[:4000])
+    finally: c.close()
+
+import json
+
+
+@app.route('/tg-shop-catalog/<tid>', methods=['GET','POST'])
+def xa_shop_catalog(tid):
+    from flask import g, jsonify
+    from urllib.parse import parse_qsl
+    t=xa_tenant(tid)
+    if not xa_active(t) or not {'clients','catalog','orders','inventory','telegram'}.issubset(xa_modules(t)): abort(403)
+    if request.method=='GET':
+        return render_template_string(XA_SHOP_CATALOG_HTML)
+    data=request.get_json(silent=True) or {}
+    try:
+        pairs=dict(parse_qsl(data.get('initData',''),strict_parsing=True))
+        supplied=pairs.pop('hash'); row=_tenant_telegram_row(tid)
+        if not row or not row['enabled']: abort(403)
+        key=hmac.new(b'WebAppData',_decrypt_bot_token(row['bot_token_enc']).encode(),hashlib.sha256).digest()
+        expected=hmac.new(key,'\n'.join(k+'='+v for k,v in sorted(pairs.items())).encode(),hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(supplied,expected) or abs(time.time()-int(pairs['auth_date']))>86400: abort(403)
+        uid=int(json.loads(pairs['user'])['id'])
+    except (ValueError,KeyError,TypeError): abort(403)
+    g.xa_public_tenant=tid
+    c=get_db_connection()
+    try:
+        xa_shop_schema(c); c.execute('BEGIN IMMEDIATE')
+        a=c.execute('SELECT * FROM xa_tg_shops WHERE tg_id=? AND status="active"',(uid,)).fetchone()
+        if not a or not c.execute('SELECT 1 FROM shops WHERE id=?',(a['shop_id'],)).fetchone(): abort(403)
+        products=[]
+        for r in c.execute('SELECT p.id,p.name,p.optom_price,p.stock,k.image_filename,k.category,k.weight FROM products p LEFT JOIN catalog_items k ON k.id=(SELECT MIN(id) FROM catalog_items WHERE active=1 AND product_id=p.id) ORDER BY k.category,p.name'):
+            d=dict(r); im=d.pop('image_filename') or ''; d['image']=im if im.startswith('https://') else (url_for('catalog_image',filename=os.path.basename(im)) if im else ''); products.append(d)
+        if data.get('action') in ('submit','save'):
+            cart=data.get('cart'); items=[]; lookup={p['id']:p for p in products}
+            if not isinstance(cart,dict) or (not cart and data.get('action')=='submit'): return jsonify(error='Savatcha bo‘sh'),400
+            for pid,q in cart.items():
+                try: p=lookup[int(pid)]; q=float(q)
+                except (KeyError,ValueError,TypeError): return jsonify(error='Mahsulot mavjud emas'),400
+                if not math.isfinite(q) or not 0<q<=min(p['stock'],1000000): return jsonify(error='Miqdor yoki qoldiq xato'),400
+                items.append(dict(pid=p['id'],qty=q,name=p['name'],optom_price=p['optom_price'],stock=p['stock']))
+            if data.get('action')=='save':
+                c.execute('DELETE FROM xa_tg_cart WHERE tg_id=?',(uid,))
+                c.executemany('INSERT INTO xa_tg_cart VALUES(?,?,?)',[(uid,p['pid'],p['qty']) for p in items]); c.commit(); return jsonify(ok=True)
+            oid=c.execute('INSERT INTO xa_tg_requests(tg_id,shop_id,agent_id,items,created) VALUES(?,?,?,?,?)',(uid,a['shop_id'],a['agent_id'],json.dumps(items),datetime.now().isoformat(timespec='minutes'))).lastrowid
+            c.execute('DELETE FROM xa_tg_cart WHERE tg_id=?',(uid,)); c.commit(); return jsonify(order_id=oid)
+        cart={str(r['pid']):r['qty'] for r in c.execute('SELECT pid,qty FROM xa_tg_cart WHERE tg_id=?',(uid,))}
+        return jsonify(products=products,cart=cart)
+    finally: c.close()
+
+XA_SHOP_CATALOG_HTML = r"""<!doctype html><html lang="uz"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><script src="https://telegram.org/js/telegram-web-app.js"></script><style>body{font:15px system-ui;background:#f1f5f4;color:#16372e;margin:0;padding:14px 14px 165px}h2{margin:8px 0}input,button{font:inherit;padding:10px;border:1px solid #ccc;border-radius:9px}button{background:#17634e;color:white;border:0}#grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.item{background:white;border-radius:12px;padding:10px;overflow:hidden}.item img{width:100%;aspect-ratio:1;object-fit:contain;background:#fafafa}.qty{display:flex;justify-content:space-between;align-items:center;margin-top:10px}footer{position:fixed;bottom:0;left:0;right:0;background:white;padding:12px;box-shadow:0 -2px 12px #0002}footer button{width:100%;margin-top:6px}#search{box-sizing:border-box;width:100%;margin:12px 0}</style><h2>Xoji Aka · Katalog</h2><input id="search" placeholder="Mahsulot qidirish"><button id="toggle">Savatchani ko‘rish</button><p id="msg"></p><div id="grid"></div><footer><strong id="total"></strong><button id="save">Savatchani saqlash</button><button id="send">Buyurtmani yuborish</button></footer><script>
+const tg=window.Telegram?.WebApp; tg?.ready();tg?.expand();let products=[],cart={},only=new URLSearchParams(location.search).get("mode")==="cart",busy=false;const $=id=>document.getElementById(id);const money=n=>n.toLocaleString('uz-UZ')+' so‘m';async function api(action){let r=await fetch(location.pathname,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({initData:tg?.initData||'',action,cart})});if(!r.ok){let d=await r.json().catch(()=>({}));throw Error(d.error||'Telegram botdan qayta oching.');}return r.json()}
+function draw(){let grid=$('grid');grid.replaceChildren();for(const p of products){let q=cart[p.id]||0;if(only?!q:!p.name.toLowerCase().includes($('search').value.toLowerCase()))continue;let el=document.createElement('div');el.className='item';if(p.image){let im=document.createElement('img');im.src=p.image;im.alt=p.name;el.append(im)}let name=document.createElement('strong');name.textContent=p.name;el.append(name);let price=document.createElement('div');price.textContent=money(p.optom_price)+(p.weight?' · '+p.weight:'');el.append(price);let bar=document.createElement('div');bar.className='qty';for(const delta of [-1,0,1]){let b=document.createElement(delta?'button':'input');if(!delta){b.type='number';b.min=0;b.max=p.stock;b.step='any';b.value=q;b.style.width='55px';b.onchange=()=>{let n=Number(b.value);if(!Number.isFinite(n)||n<0||n>p.stock){b.value=q;return}if(n)cart[p.id]=n;else delete cart[p.id];draw()}}else b.textContent=delta<0?'−':'+';if(delta)b.onclick=()=>{if(busy)return;let n=Math.max(0,Math.min(p.stock,q+delta));if(n)cart[p.id]=n;else delete cart[p.id];draw()};bar.append(b)}el.append(bar);grid.append(el)}$('total').textContent='Jami: '+money(products.reduce((n,p)=>n+(cart[p.id]||0)*p.optom_price,0));$('save').disabled=busy;$('send').disabled=busy||!Object.keys(cart).length}
+$('save').onclick=async()=>{if(busy)return;busy=true;try{await api('save');$('msg').textContent='Savatcha saqlandi.'}catch(e){$('msg').textContent=e.message}finally{busy=false;draw()}};$('toggle').textContent=only?'Katalogga qaytish':'Savatchani ko‘rish';$('search').oninput=draw;$('toggle').onclick=()=>{only=!only;$('toggle').textContent=only?'Katalogga qaytish':'Savatchani ko‘rish';draw()};$('send').onclick=async()=>{if(busy||!confirm('Buyurtmani yuborasizmi?'))return;busy=true;draw();try{let d=await api('submit');cart={};$('msg').textContent='Buyurtma #'+d.order_id+' yuborildi. Admin tasdig‘i kutilmoqda.'}catch(e){$('msg').textContent=e.message}finally{busy=false;draw()}};api('load').then(d=>{products=d.products;cart=d.cart;if(!products.length)$('msg').textContent='Mahsulotlar bazasi bo‘sh.';draw()}).catch(e=>{$('msg').textContent=e.message;$('send').disabled=true;$('save').disabled=true});</script></html>"""
+
+@app.route('/tg-shop-admin',methods=['GET','POST'])
+def xa_tg_shop_admin():
+    if not session.get('logged_in') or session.get('role')!='admin' or not session.get('tenant_id'): abort(403)
+    tid=session['tenant_id']; t=xa_tenant(tid)
+    if not xa_active(t) or not {'clients','orders','catalog','inventory','telegram'}.issubset(xa_modules(t)): abort(403)
+    c=get_db_connection()
+    try:
+        xa_shop_schema(c)
+        if request.method=='POST':
+            xa_pro_post(); c.execute('BEGIN IMMEDIATE'); action=request.form.get('action'); rid=int(request.form['id'])
+            if action=='bind':
+                sid=int(request.form['shop']); aid=int(request.form['agent']); sh=c.execute('SELECT * FROM shops WHERE id=?',(sid,)).fetchone(); u=c.execute("SELECT * FROM users WHERE tg_id=? AND role='agent'",(aid,)).fetchone()
+                if not sh or not u or (u['territory'] and sh['territory'] and u['territory']!=sh['territory']): return 'Do‘kon yoki agent mos emas',400
+                c.execute("UPDATE xa_tg_shops SET shop_id=?,agent_id=?,status='active' WHERE tg_id=?",(sid,aid,rid))
+            elif action=='block': c.execute("UPDATE xa_tg_shops SET status='blocked' WHERE tg_id=?",(rid,))
+            elif action=='reject': c.execute("UPDATE xa_tg_requests SET status='rejected' WHERE id=? AND status='pending'",(rid,))
+            elif action=='approve':
+                r=c.execute("SELECT * FROM xa_tg_requests WHERE id=? AND status='pending'",(rid,)).fetchone()
+                if not r: return 'So‘rov allaqachon ko‘rib chiqilgan',409
+                a=c.execute("SELECT * FROM xa_tg_shops WHERE tg_id=? AND status='active'",(r['tg_id'],)).fetchone()
+                if not a or a['shop_id']!=r['shop_id'] or a['agent_id']!=r['agent_id']: return 'Biriktirish o‘zgargan',409
+                sh=c.execute('SELECT * FROM shops WHERE id=?',(r['shop_id'],)).fetchone(); u=c.execute("SELECT * FROM users WHERE tg_id=? AND role='agent'",(r['agent_id'],)).fetchone()
+                if not sh or not u: return 'Do‘kon yoki agent topilmadi',409
+                items=[]; lines=[]; total=cost=0
+                for i in json.loads(r['items']):
+                    p=c.execute('SELECT * FROM products WHERE id=?',(i['pid'],)).fetchone(); q=i['qty']
+                    if not p or p['stock']<q or p['optom_price']!=i['optom_price']: return 'Qoldiq yoki narx o‘zgargan. So‘rovni rad etib qayta yuborishni so‘rang.',409
+                    price=p['optom_price']; total+=price*q; cost+=safe_number(p['cost_price'])*q; items.append(dict(name=p['name'],qty=q,price=price)); lines.append(f"{p['name']} - {q}x = {price*q:,.0f} so'm")
+                    c.execute('UPDATE products SET stock=stock-? WHERE id=?',(q,p['id'])); record_stock_movement(c,p['name'],-q,'Buyurtma','Telegram do‘konchi')
+                if 'credit_limit' in sh.keys() and safe_number(sh['credit_limit'])>0 and shop_credit_used(c,sh['name'])+total>safe_number(sh['credit_limit']): return 'Kredit limiti oshdi',409
+                stamp=datetime.now().strftime('%Y-%m-%d %H:%M'); comment='Telegram do‘konchi'
+                oid=c.execute("INSERT INTO orders(shop_name,agent_name,total_sum,items_text,status,date,price_type,discount,comment,cost_total) VALUES(?,?,?,?,'Yangi',?,'optom',0,?,?)",(sh['name'],u['name'],total,'\n'.join(lines),stamp,comment,cost)).lastrowid
+                c.execute('UPDATE xa_tg_requests SET status="approved",order_id=? WHERE id=?',(oid,rid))
+                c.execute("CREATE TABLE IF NOT EXISTS xa_notify_queue (id INTEGER PRIMARY KEY, order_id INTEGER, payload TEXT NOT NULL, target INTEGER NOT NULL DEFAULT 0, part TEXT NOT NULL, status TEXT DEFAULT 'pending', attempts INTEGER DEFAULT 0, next_at REAL DEFAULT 0, error TEXT DEFAULT '', UNIQUE(order_id,target,part))")
+                payload=dict(order_id=oid,shop_name=sh['name'],agent_name=u['name'],date_str=stamp,price_type='optom',items=items,comment=comment,total=total,discount=0,shop_info=dict(phone=sh['phone'],landmark=sh['landmark']))
+                c.execute("INSERT OR IGNORE INTO xa_notify_queue(order_id,payload,part) VALUES(?,?,'setup')",(oid,json.dumps(payload,ensure_ascii=False)))
+            else: abort(400)
+            c.commit(); return redirect('/tg-shop-admin')
+        return xa_page('''<section><a href="/workspace">← Bosh panel</a><h2>Telegram do‘konchilar</h2>{% for a in accounts %}<form method="post"><input type="hidden" name="csrf" value="{{csrf}}"><input type="hidden" name="id" value="{{a.tg_id}}"><p>{{a.name}} · {{a.phone}} · {{a.shop_label}} · {{a.status}}</p><select name="shop">{% for s in shops %}<option value="{{s.id}}" {% if s.id==a.shop_id %}selected{% endif %}>{{s.name}}</option>{% endfor %}</select><select name="agent">{% for u in agents %}<option value="{{u.tg_id}}" {% if u.tg_id==a.agent_id %}selected{% endif %}>{{u.name}}</option>{% endfor %}</select><button name="action" value="bind">Biriktirish / tasdiqlash</button><button name="action" value="block">Bloklash</button></form>{% endfor %}</section><section><h2>Buyurtma so‘rovlari</h2>{% for r,items in rows %}<form method="post"><input type="hidden" name="csrf" value="{{csrf}}"><input type="hidden" name="id" value="{{r.id}}"><p>#{{r.id}} · {{r.shop}} · {{r.created}} · {{r.status}}</p>{% for i in items %}<p>{{i.name}} × {{i.qty}} — {{i.optom_price}}</p>{% endfor %}{% if r.status=='pending' %}<button name="action" value="approve">Tasdiqlash</button><button name="action" value="reject">Rad etish</button>{% endif %}</form>{% endfor %}</section>''',csrf=xa_pro_token(),accounts=c.execute('SELECT * FROM xa_tg_shops ORDER BY status,name').fetchall(),shops=c.execute('SELECT id,name FROM shops ORDER BY name').fetchall(),agents=c.execute("SELECT tg_id,name FROM users WHERE role='agent' ORDER BY name").fetchall(),rows=[(r,json.loads(r['items'])) for r in c.execute('SELECT r.*,s.name AS shop FROM xa_tg_requests r LEFT JOIN shops s ON s.id=r.shop_id ORDER BY r.id DESC LIMIT 200')])
+    finally: c.close()
 
 
 @bot.message_handler(commands=['start'])
 def start_command(message):
+  if xa_shop_start(message): return
   tg_id = message.from_user.id
   if is_admin_tg(tg_id):
     bot.send_message(
@@ -1172,17 +1630,7 @@ def start_command(message):
     )
 
 
-@bot.message_handler(func=lambda message: message.text == "📊 Oylik hisobim")
-def agent_salary_report_bot(message):
-    tg_id = message.from_user.id
-    conn = get_db_connection()
-    user = conn.execute("SELECT name FROM users WHERE tg_id = ?", (tg_id,)).fetchone()
-    if not user:
-        conn.close()
-        bot.send_message(message.chat.id, "Foydalanuvchi topilmadi.")
-        return
-    agent_name = user['name']
-    
+def apk_shared_salary(conn, agent_name):
     agent_orders = conn.execute("SELECT items_text, total_sum FROM orders WHERE agent_name = ? AND status != 'Bekor'", (agent_name,)).fetchall()
     calculated_salary = 0
     for ao in agent_orders:
@@ -1205,6 +1653,21 @@ def agent_salary_report_bot(message):
     adv_res = conn.execute("SELECT SUM(amount) as s FROM advances WHERE worker_name = ?", (agent_name,)).fetchone()
     total_adv = adv_res['s'] if adv_res and adv_res['s'] else 0
     final_salary = calculated_salary - total_adv
+    return dict(earned=calculated_salary, advances=total_adv, balance=final_salary)
+
+@bot.message_handler(func=lambda message: message.text == "📊 Oylik hisobim")
+def agent_salary_report_bot(message):
+    tg_id = message.from_user.id
+    conn = get_db_connection()
+    user = conn.execute("SELECT name FROM users WHERE tg_id = ?", (tg_id,)).fetchone()
+    if not user:
+        conn.close()
+        bot.send_message(message.chat.id, "Foydalanuvchi topilmadi.")
+        return
+    agent_name = user['name']
+    
+    salary = apk_shared_salary(conn, agent_name)
+    calculated_salary, total_adv, final_salary = salary['earned'], salary['advances'], salary['balance']
     conn.close()
     
     text = (
@@ -1271,7 +1734,7 @@ def ekspeditor_ask_payment_amount(message):
     switch_role_menu(message)
     return
   shop_name = message.text
-  user_steps[message.from_user.id] = {'pay_shop': shop_name}
+  user_steps[bot_state_key(message.from_user.id)] = {'pay_shop': shop_name}
   msg = bot.send_message(
       message.chat.id,
       f"'{shop_name}' uchun qancha to'lov kirdi (summa):",
@@ -1284,7 +1747,7 @@ def ekspeditor_process_payment_request(message):
   uid = message.from_user.id
   try:
     amount = float(message.text)
-    shop_name = user_steps.get(uid, {}).get('pay_shop', 'Nomalum')
+    shop_name = user_steps.get(bot_state_key(uid), {}).get('pay_shop', 'Nomalum')
     
     conn = get_db_connection()
     user_res = conn.execute('SELECT name FROM users WHERE tg_id = ?', (uid,)).fetchone()
@@ -1312,7 +1775,7 @@ def ekspeditor_process_payment_request(message):
         types.InlineKeyboardButton("❌ Bekor qilish", callback_data=f"reject_pay_{req_id}")
     )
     bot.send_message(
-        ADMIN_ID,
+        get_tenant_admin_id(),
         f"💰 **YANGI TO'LOV SO'ROVI (#{req_id})**\n\n"
         f"🏪 Do'kon: {shop_name}\n"
         f"👤 Ekspeditor: {ekspeditor_name}\n"
@@ -1468,9 +1931,9 @@ def zavsklad_combine_and_send(call):
     )
     
     try:
-        bot.send_message(SEX_GROUP_ID, group_text, parse_mode="Markdown")
+        bot.send_message(get_tenant_group_id('sex'), group_text, parse_mode="Markdown")
         with open(excel_file, 'rb') as doc_group:
-            bot.send_document(SEX_GROUP_ID, doc_group, caption="📄 Yaxlit Yig'ma Nakladnoy (Excel)")
+            bot.send_document(get_tenant_group_id('sex'), doc_group, caption="📄 Yaxlit Yig'ma Nakladnoy (Excel)")
         bot.answer_callback_query(call.id, "Yaxlit buyurtma muvaffaqiyatli guruhga yuborildi!")
         bot.send_message(call.message.chat.id, "✅ Yaxlit buyurtma matn va Excel ko'rinishida guruhga yuborildi!")
         # Faqat yuborish muvaffaqiyatli bo‘lgandan keyin barcha qatnashgan buyurtmalarni yig‘ildi holatiga o‘tkazamiz.
@@ -1572,7 +2035,7 @@ def order_payment_start(call):
     if remaining<=0:
         bot.answer_callback_query(call.id,'Bu nakladnoy to‘liq to‘langan.')
         return
-    user_steps[call.from_user.id]={'pending_order_payment':order_id,'payment_remaining':remaining}
+    user_steps[bot_state_key(call.from_user.id)]={'pending_order_payment':order_id,'payment_remaining':remaining}
     bot.answer_callback_query(call.id)
     msg=bot.send_message(call.message.chat.id,
         f"💳 <b>#{order_id} nakladnoy to‘lovi</b>\\n"
@@ -1583,7 +2046,7 @@ def order_payment_start(call):
     bot.register_next_step_handler(msg, order_payment_amount_received)
 
 def order_payment_amount_received(message):
-    state=user_steps.get(message.from_user.id,{})
+    state=user_steps.get(bot_state_key(message.from_user.id),{})
     order_id=state.get('pending_order_payment')
     remaining=safe_number(state.get('payment_remaining'))
     if not order_id:
@@ -1601,7 +2064,7 @@ def order_payment_amount_received(message):
     order=conn.execute("SELECT shop_name,total_sum,status FROM orders WHERE id=?",(order_id,)).fetchone()
     if not order or order['status']!='Yetkazildi':
         conn.close()
-        user_steps.pop(message.from_user.id,None)
+        user_steps.pop(bot_state_key(message.from_user.id),None)
         bot.send_message(message.chat.id,'Buyurtma topilmadi yoki yetkazilgan holatda emas.')
         return
     shop=conn.execute('SELECT debt FROM shops WHERE name=?',(order['shop_name'],)).fetchone()
@@ -1626,7 +2089,7 @@ def order_payment_amount_received(message):
     conn.commit()
     total_paid=conn.execute('SELECT COALESCE(SUM(amount),0) AS s FROM order_payments WHERE order_id=?',(order_id,)).fetchone()['s']
     conn.close()
-    user_steps.pop(message.from_user.id,None)
+    user_steps.pop(bot_state_key(message.from_user.id),None)
     remaining=max(0,safe_number(order['total_sum'])-safe_number(total_paid))
     bot.send_message(message.chat.id,
         f"✅ #{order_id} nakladnoy uchun {paid_now:,.0f} so‘m to‘lov kassaga kirim qilindi.\\n"
@@ -1656,7 +2119,7 @@ def sex_income_start(message):
     bot.send_message(message.chat.id, '❌ Mahsulotlar topilmadi.')
     return
 
-  user_steps[message.from_user.id] = {'sex_cart': {}}
+  user_steps[bot_state_key(message.from_user.id)] = {'sex_cart': {}}
   send_sex_product_menu(message)
 
 
@@ -1698,7 +2161,7 @@ def sex_income_choose_product(message):
     send_sex_product_menu(message)
     return
 
-  user_steps[message.from_user.id]['current_product'] = message.text
+  user_steps[bot_state_key(message.from_user.id)]['current_product'] = message.text
   msg = bot.send_message(
       message.chat.id,
       f"🔢 <b>{message.text}</b> uchun miqdorni (kg / dona) kiriting:",
@@ -1712,8 +2175,8 @@ def sex_income_add_to_cart(message):
   uid = message.from_user.id
   try:
     qty = float(message.text)
-    p_name = user_steps[uid]['current_product']
-    user_steps[uid]['sex_cart'][p_name] = qty
+    p_name = user_steps[bot_state_key(uid)]['current_product']
+    user_steps[bot_state_key(uid)]['sex_cart'][p_name] = qty
     bot.send_message(
         message.chat.id, f"📥 Qo'shildi: <b>{p_name}</b> — <b>{qty}</b>"
     )
@@ -1725,7 +2188,7 @@ def sex_income_add_to_cart(message):
 
 def finish_sex_income(message):
   uid = message.from_user.id
-  data = user_steps.get(uid)
+  data = user_steps.get(bot_state_key(uid))
   if not data or not data.get('sex_cart'):
     bot.send_message(
         message.chat.id, "Savat bo'sh!", reply_markup=get_main_menu('sex')
@@ -1783,18 +2246,18 @@ def finish_sex_income(message):
         f"📅 <b>Sana:</b> {bugun}\n\n"
         f"<b>Kirim qilingan mahsulotlar:</b>\n{items_text}"
     )
-    bot.send_message(SEX_GROUP_ID, group_text, parse_mode='HTML')
+    bot.send_message(get_tenant_group_id('sex'), group_text, parse_mode='HTML')
     with open(excel_file, 'rb') as doc_group:
       bot.send_document(
-          SEX_GROUP_ID, doc_group, caption=f'📄 Kirim Nakladnoy (#{income_id})'
+          get_tenant_group_id('sex'), doc_group, caption=f'📄 Kirim Nakladnoy (#{income_id})'
       )
   except Exception as e:
     print('Sex guruhiga yuborish xatosi:', e)
 
   if os.path.exists(excel_file):
     os.remove(excel_file)
-  if uid in user_steps:
-    del user_steps[uid]
+  if bot_state_key(uid) in user_steps:
+    del user_steps[bot_state_key(uid)]
 
 
 @bot.message_handler(func=lambda message: message.text == '📋 Ombordagi Qoldiqlar')
@@ -2034,14 +2497,14 @@ def admin_debt_shop_selected(call):
     if not shop:
         bot.answer_callback_query(call.id, 'Do‘kon topilmadi.')
         return
-    user_steps[call.from_user.id] = {'admin_debt_shop_id': shop_id, 'admin_debt_shop_name': shop['name']}
+    user_steps[bot_state_key(call.from_user.id)] = {'admin_debt_shop_id': shop_id, 'admin_debt_shop_name': shop['name']}
     bot.answer_callback_query(call.id)
     msg = bot.send_message(call.message.chat.id, f"🏪 {shop['name']}\nHozirgi qarz: {safe_number(shop['debt']):,.0f} so‘m\n\nQarzga qo‘shish uchun manfiy summa kiriting (masalan -510000), to‘lovni ayirish uchun musbat summa kiriting (masalan 100000):")
     bot.register_next_step_handler(msg, admin_debt_amount_received)
 
 
 def admin_debt_amount_received(message):
-    state = user_steps.get(message.from_user.id, {})
+    state = user_steps.get(bot_state_key(message.from_user.id), {})
     shop_id = state.get('admin_debt_shop_id')
     if not shop_id:
         bot.send_message(message.chat.id, 'Amal muddati tugadi. Qarzdorlik bo‘limini qayta oching.')
@@ -2058,7 +2521,7 @@ def admin_debt_amount_received(message):
     shop = conn.execute('SELECT name, debt FROM shops WHERE id = ?', (shop_id,)).fetchone()
     if not shop:
         conn.close()
-        user_steps.pop(message.from_user.id, None)
+        user_steps.pop(bot_state_key(message.from_user.id), None)
         bot.send_message(message.chat.id, 'Do‘kon topilmadi.')
         return
     # Manfiy qiymat eski qarzni qo‘shadi; musbat qiymat qarz to‘lovini ayiradi.
@@ -2070,7 +2533,7 @@ def admin_debt_amount_received(message):
     log_audit(conn, 'Telegram admin qarzdorlikni o‘zgartirdi', 'shop', shop_id, f"do‘kon={shop['name']}; kiritilgan={raw}; yangi_qoldiq={new_debt}")
     conn.commit()
     conn.close()
-    user_steps.pop(message.from_user.id, None)
+    user_steps.pop(bot_state_key(message.from_user.id), None)
     bot.send_message(message.chat.id, f"✅ {shop['name']} qarzdorligi yangilandi.\nYangi qarz: {new_debt:,.0f} so‘m", reply_markup=get_main_menu('admin'))
 
 
@@ -2090,7 +2553,7 @@ def admin_income_source_received(message):
     if not source or source.startswith('/'):
         bot.send_message(message.chat.id, 'Kirim manbasini matn bilan kiriting.')
         return
-    user_steps[message.from_user.id] = {'admin_income_source': source}
+    user_steps[bot_state_key(message.from_user.id)] = {'admin_income_source': source}
     msg = bot.send_message(message.chat.id, 'Kirim summasini so‘mda kiriting:')
     bot.register_next_step_handler(msg, admin_income_amount_received)
 
@@ -2098,7 +2561,7 @@ def admin_income_source_received(message):
 def admin_income_amount_received(message):
     if not is_admin_tg(message.from_user.id):
         return
-    state = user_steps.get(message.from_user.id, {})
+    state = user_steps.get(bot_state_key(message.from_user.id), {})
     source = state.get('admin_income_source')
     try:
         amount = float(str(message.text).replace(' ', '').replace(',', '.'))
@@ -2114,7 +2577,7 @@ def admin_income_amount_received(message):
     log_audit(conn, 'Telegram admin kirim kiritdi', 'income', '', f'manba={source}; summa={amount}')
     conn.commit()
     conn.close()
-    user_steps.pop(message.from_user.id, None)
+    user_steps.pop(bot_state_key(message.from_user.id), None)
     bot.send_message(message.chat.id, f'✅ Kirim saqlandi: {source} — {amount:,.0f} so‘m', reply_markup=get_main_menu('admin'))
 
 
@@ -2143,7 +2606,7 @@ def send_catalog_categories_to_agent(message):
     ))
     bot.send_message(
         message.chat.id,
-        '🖼 <b>XOJI AKA — MAHSULOTLAR KATALOGI</b>\n\n'
+        '🖼 <b>Xoji Aka — MAHSULOTLAR KATALOGI</b>\n\n'
         'Barcha mahsulotlar bitta sahifada ochiladi. Rasmlarni slayd qilib ko‘rishingiz mumkin; '
         'har bir mahsulot yonida nomi, og‘irligi va narxi ko‘rsatiladi.',
         parse_mode='HTML',
@@ -2269,7 +2732,7 @@ def filtered_catalog_callback(call):
     ]
 )
 def admin_other_sections(message):
-  if message.from_user.id != ADMIN_ID:
+  if message.from_user.id != get_tenant_admin_id():
     return
   conn = get_db_connection()
 
@@ -2376,22 +2839,14 @@ def change_status_logic(call):
   new_status = status_map[mode]
   conn = get_db_connection()
   
-  ord_data = conn.execute("SELECT shop_name, total_sum, status FROM orders WHERE id = ?", (order_id,)).fetchone()
-  if ord_data:
-      old_delivered = ord_data['status'] == 'Yetkazildi'
-      new_delivered = new_status == 'Yetkazildi'
-      if old_delivered != new_delivered:
-          shop_name = ord_data['shop_name']
-          shop_res = conn.execute("SELECT debt FROM shops WHERE name = ?", (shop_name,)).fetchone()
-          if shop_res:
-              curr_debt = safe_number(shop_res['debt'])
-              delta = safe_number(ord_data['total_sum']) * (1 if new_delivered else -1)
-              conn.execute("UPDATE shops SET debt = ? WHERE name = ?", (max(0, curr_debt + delta), shop_name))
-      conn.execute('UPDATE orders SET status = ? WHERE id = ?', (new_status, order_id))
-      conn.execute('INSERT INTO order_status_history (order_id, status, changed_at) VALUES (?, ?, ?)',
-          (order_id, new_status, datetime.now().strftime('%Y-%m-%d %H:%M')))
-  conn.commit()
-  conn.close()
+  try:
+      conn.execute('BEGIN IMMEDIATE')
+      ord_data=conn.execute('SELECT id FROM orders WHERE id=?',(order_id,)).fetchone()
+      v6_change_status(conn,order_id,new_status,'Telegram status')
+      conn.commit()
+  except Exception as exc:
+      conn.rollback(); bot.answer_callback_query(call.id,str(exc)[:180],show_alert=True); return
+  finally: conn.close()
   if new_status == 'Yetkazildi' and ord_data:
       pay_markup=types.InlineKeyboardMarkup()
       pay_markup.add(types.InlineKeyboardButton('💳 To‘lov kiritish',callback_data=f"order_pay_{order_id}"))
@@ -2623,6 +3078,7 @@ def update_product(prod_id):
 
 @app.route('/adjust_stock_web', methods=['POST'])
 def adjust_stock_web():
+  if not request.form.get('correction_reason','').strip(): return 'Korrektirovka sababini kiriting.',400
   prod_id = request.form.get('prod_id')
   action = request.form.get('action')
   qty = safe_number(request.form.get('qty', 0), minimum=0)
@@ -2657,35 +3113,47 @@ def adjust_stock_web():
 
 @app.route('/add_agent_web', methods=['POST'])
 def add_agent_web():
-  name = request.form.get('name')
-  phone = request.form.get('phone')
-  tg_id = request.form.get('tg_id')
+  from flask import flash
+  if not session.get('logged_in') or session.get('role') != 'admin' or not session.get('tenant_id'):
+    abort(403)
+  target = url_for('index') + '#tab-agents'
+  name = (request.form.get('name') or '').strip()
+  phone = (request.form.get('phone') or '').strip()
+  raw_id = (request.form.get('tg_id') or '').strip()
   role = request.form.get('role', 'agent')
   territory = request.form.get('territory', '')
   salary_percent = safe_number(request.form.get('salary_percent', '5'), default=5.0, minimum=0, maximum=100)
-  if tg_id:
-    try:
-      tg_id = int(tg_id)
-    except:
-      tg_id = None
-
-  if name:
+  if not name or role not in ('agent','sex','zavsklad','ekspeditor','agent,sex'):
+    flash('Ism va rolni tekshiring.', 'danger')
+    return redirect(target)
+  try:
+    tg_id = int(raw_id) if raw_id else None
+    if tg_id is not None and not 0 < tg_id < 8000000000000000000:
+      raise ValueError()
+  except ValueError:
+    flash('Telegram ID noto‘g‘ri.', 'danger')
+    return redirect(target)
+  conn = None
+  try:
     conn = get_db_connection()
-    try:
-      # Telegram ID kiritilmagan sex xodimi uchun maxsus lokal ID ajratiladi.
-      # Katta musbat ID Flask tahrirlash/o‘chirish URL yo‘llari bilan ham mos keladi.
-      if not tg_id:
-        max_local = conn.execute('SELECT MAX(tg_id) AS m FROM users WHERE tg_id >= 8000000000000000000').fetchone()['m']
-        tg_id = (max_local + 1) if max_local is not None else 8000000000000000000
-      conn.execute(
-          'INSERT OR REPLACE INTO users (tg_id, name, phone, role, territory, salary_percent) VALUES (?, ?, ?, ?, ?, ?)',
-          (tg_id, name, phone or '', role, territory, salary_percent),
-      )
-      conn.commit()
-    except Exception as e:
-      print('Xodim qo\'shish xatosi:', e)
-    conn.close()
-  return redirect(url_for('index'))
+    conn.execute('BEGIN IMMEDIATE')
+    if tg_id is None:
+      m = conn.execute('SELECT MAX(tg_id) FROM users WHERE tg_id >= 8000000000000000000').fetchone()[0]
+      tg_id = m + 1 if m is not None else 8000000000000000000
+    conn.execute('INSERT INTO users (tg_id,name,phone,role,territory,salary_percent) VALUES (?,?,?,?,?,?)', (tg_id,name,phone,role,territory,salary_percent))
+    conn.commit()
+    flash('Xodim muvaffaqiyatli qo‘shildi: ' + name, 'success')
+  except sqlite3.IntegrityError:
+    if conn: conn.rollback()
+    flash('Xodim saqlanmadi: ID band yoki baza cheklovi mavjud.', 'danger')
+    app.logger.exception('Xodim qo‘shish xatosi')
+  except Exception:
+    if conn: conn.rollback()
+    flash('Xodim saqlanmadi. Render Logs bo‘limini tekshiring.', 'danger')
+    app.logger.exception('Xodim qo‘shish xatosi')
+  finally:
+    if conn: conn.close()
+  return redirect(target)
 
 
 @app.route('/import_shops_excel', methods=['POST'])
@@ -2697,7 +3165,7 @@ def import_shops_excel():
     return redirect(url_for('index'))
 
   try:
-    df = pd.read_excel(file)
+    df = pd.read_excel(file, engine='openpyxl')
     conn = get_db_connection()
     cursor = conn.cursor()
 
@@ -2752,7 +3220,7 @@ def import_shops_excel():
     conn.commit()
     conn.close()
   except Exception as e:
-    print('Excel import xatosi:', e)
+    app.logger.exception('Excel import xatosi'); return 'Excel import bajarilmadi. XLSX fayl va ustunlarni tekshiring.',400
 
   return redirect(url_for('index'))
 
@@ -2766,7 +3234,7 @@ def import_products_excel():
     return redirect(url_for('index'))
 
   try:
-    df = pd.read_excel(file)
+    df = pd.read_excel(file, engine='openpyxl')
     conn = get_db_connection()
     cursor = conn.cursor()
 
@@ -2839,7 +3307,10 @@ def import_products_excel():
 @app.route('/approve_agent/<int:tg_id>', methods=['POST'])
 def web_approve_agent(tg_id):
   conn = get_db_connection()
-  conn.execute("UPDATE users SET role = 'agent' WHERE tg_id = ?", (tg_id,))
+  pending = conn.execute("SELECT phone FROM users WHERE tg_id=? AND role='pending'",(tg_id,)).fetchone()
+  if not pending or any(xa_phone_key(pending['phone']) and xa_phone_key(pending['phone'])==xa_phone_key(a['phone']) for a in conn.execute("SELECT phone FROM users WHERE role!='pending'")):
+    conn.close(); return 'Agentlar bo‘limida registratsiya so‘rovini biriktiring.', 409
+  conn.execute("UPDATE users SET role = 'agent' WHERE tg_id = ? AND role='pending'", (tg_id,))
   conn.commit()
   conn.close()
   try:
@@ -2876,20 +3347,46 @@ def update_agent(tg_id):
 
   if not name:
     return 'Agent nomini kiriting.', 400
-  conn = get_db_connection()
+  if not session.get('logged_in') or session.get('role') != 'admin' or not session.get('tenant_id'):
+    return 'Ruxsat yo‘q', 403
+  conn = apk_db(session['tenant_id'])
   try:
-    conn.execute(
-        'UPDATE users SET name = ?, phone = ?, role = ?, territory = ?, salary_percent = ? WHERE tg_id = ?',
-        (name, phone, role, territory, salary_percent, tg_id),
-    )
-    log_audit(conn, 'Agent tahrirlandi', 'agent', tg_id, f'nomi={name}; rol={role}; foiz={salary_percent}')
+    conn.execute('BEGIN IMMEDIATE')
+    old = conn.execute('SELECT * FROM users WHERE tg_id=?', (tg_id,)).fetchone()
+    if not old: raise ValueError('Agent topilmadi')
+    new_id = tg_id
+    if 'telegram_id' in request.form:
+      raw = request.form['telegram_id'].strip()
+      if raw:
+        if not raw.isascii() or not raw.isdigit() or not 0 < int(raw) < 2**52: raise ValueError('Telegram ID noto‘g‘ri')
+        new_id = int(raw)
+        if new_id == get_tenant_admin_id(): raise ValueError('Bu Telegram ID administratorga tegishli')
+      elif tg_id < 8000000000000000000:
+        m = conn.execute('SELECT MAX(tg_id) FROM users WHERE tg_id>=8000000000000000000').fetchone()[0]
+        new_id = (m+1) if m is not None else 8000000000000000000
+    if new_id != tg_id:
+      if conn.execute('SELECT 1 FROM users WHERE tg_id=?',(new_id,)).fetchone(): raise ValueError('Telegram ID boshqa xodimga biriktirilgan')
+      for table,col in [('xa_agent_categories','agent_id'),('xa_agent_category_mode','agent_id'),('apk_accounts','agent_id'),('apk_orders','agent_id'),('staff_locations','tg_id')]:
+        if conn.execute('SELECT 1 FROM sqlite_master WHERE type=\'table\' AND name=?',(table,)).fetchone():
+          conn.execute(f'UPDATE {table} SET {col}=? WHERE {col}=?',(new_id,tg_id))
+    conn.execute('UPDATE users SET tg_id=?,name=?,phone=?,role=?,territory=?,salary_percent=? WHERE tg_id=?',(new_id,name,phone,role,territory,salary_percent,tg_id))
+    conn.execute('UPDATE users SET can_add_shop=? WHERE tg_id=?',(int(request.form.get('can_add_shop')=='1'),new_id))
+    action=request.form.get('apk_action','keep')
+    if action=='block': conn.execute('DELETE FROM apk_accounts WHERE agent_id=?',(new_id,))
+    elif action=='save':
+      if role!='agent' or not apk_allowed(xa_tenant(session['tenant_id'])): raise ValueError('APK moduli yoki agent roli faol emas')
+      login=request.form.get('apk_login','').strip(); pw=request.form.get('apk_password','')
+      acc=conn.execute('SELECT pw FROM apk_accounts WHERE agent_id=?',(new_id,)).fetchone()
+      if not login or len(login)>100 or (pw and not 8<=len(pw)<=256) or (not pw and not acc): raise ValueError('Login va kamida 8 belgili parol kiriting')
+      conn.execute('INSERT INTO apk_accounts VALUES(?,?,?) ON CONFLICT(agent_id) DO UPDATE SET login=excluded.login,pw=excluded.pw',(new_id,login,generate_password_hash(pw) if pw else acc['pw']))
+    log_audit(conn,'Agent tahrirlandi','agent',new_id,'Telegram / APK sozlamalari')
     conn.commit()
-  except Exception as e:
-    conn.rollback()
-    print('Agentni tahrirlash xatosi:', e)
-  finally:
-    conn.close()
-  return redirect(url_for('index'))
+  except (ValueError,sqlite3.IntegrityError) as e:
+    conn.rollback(); return escape(str(e)),400
+  except Exception:
+    conn.rollback(); app.logger.exception('Agent tahrirlash'); return 'Saqlashda xato',500
+  finally: conn.close()
+  return redirect('/workspace#tab-agents')
 
 
 @bot.message_handler(func=lambda message: message.text == '🌐 Web kabinetim')
@@ -3037,7 +3534,7 @@ AGENT_WEBAPP_TEMPLATE = """
                 <label class="form-label small fw-bold">Do'konni tanlang:</label>
                 <select name="shop_name" class="form-select" required>
                     <option value="">-- Do'kon tanlang --</option>
-                    {% for s in shops %}<option value="{{ s['name'] }}">{{ s['name'] }} ({{ s['region'] }})</option>{% endfor %}
+                    {% for s in shops if s.xa_active_flag %}<option value="{{ s['name'] }}">{{ s['name'] }} ({{ s['region'] }})</option>{% endfor %}
                 </select>
             </div>
             <div class="mb-3">
@@ -3058,7 +3555,7 @@ AGENT_WEBAPP_TEMPLATE = """
                     <div class="col-7">
                         <select name="product_name" class="form-select form-select-sm" required>
                             <option value="">-- Tovar --</option>
-                            {% for p in products %}<option value="{{ p['name'] }}">{{ p['name'] }} ({{ "{:,.0f}".format(p['optom_price']) }})</option>{% endfor %}
+                            {% for p in products if p.xa_active_flag %}<option value="{{ p['name'] }}">{{ p['name'] }} ({{ "{:,.0f}".format(p['optom_price']) }})</option>{% endfor %}
                         </select>
                     </div>
                     <div class="col-4">
@@ -3233,8 +3730,8 @@ def agent_webapp(tg_id):
         if action == 'mark_visit':
             shop_id = int(safe_number(request.form.get('shop_id'), 0, minimum=1))
             interval_days = int(safe_number(request.form.get('interval_days', 7), 7, minimum=1, maximum=60))
-            shop = conn.execute('SELECT * FROM shops WHERE id = ?', (shop_id,)).fetchone()
-            allowed_shop = bool(shop) and (not agent_territory or not shop['territory'] or shop['territory'] == agent_territory)
+            shop = conn.execute('SELECT * FROM shops WHERE xa_active_flag=1 AND id = ?', (shop_id,)).fetchone()
+            allowed_shop = bool(shop) and bool(shop['xa_active_flag']) and (not agent_territory or not shop['territory'] or shop['territory'] == agent_territory)
             if not allowed_shop:
                 conn.close()
                 return 'Bu do‘kon sizning hududingizga biriktirilmagan.', 403
@@ -3253,6 +3750,8 @@ def agent_webapp(tg_id):
             conn.close()
             return redirect(make_staff_web_url(tg_id))
         shop_name = request.form.get('shop_name')
+        if not conn.execute('SELECT 1 FROM shops WHERE name=? AND xa_active_flag=1',(shop_name,)).fetchone():
+            conn.close(); return 'Do‘kon nofaol yoki mavjud emas',403
         price_type = request.form.get('price_type', 'optom')
         comment = request.form.get('comment', '')
         product_names = request.form.getlist('product_name')
@@ -3272,7 +3771,7 @@ def agent_webapp(tg_id):
             except:
                 qty = 1
                 
-            prod = conn.execute('SELECT optom_price, chakana_price, cost_price, stock, id FROM products WHERE name = ?', (p_name,)).fetchone()
+            prod = conn.execute('SELECT optom_price, chakana_price, cost_price, stock, id FROM products WHERE xa_active_flag=1 AND name = ?', (p_name,)).fetchone()
             if prod:
                 found_items += 1
                 price = prod['optom_price'] if price_type == 'optom' else (prod['chakana_price'] or prod['optom_price'])
@@ -3298,7 +3797,7 @@ def agent_webapp(tg_id):
         if found_items == 0:
             conn.close()
             return 'Savatchada ombor mahsulotlariga mos keladigan mahsulot yo‘q. Katalog nomini ombor mahsuloti bilan bir xil qiling.', 400
-        shop_credit=conn.execute('SELECT debt,credit_limit FROM shops WHERE name=?',(shop_name,)).fetchone()
+        shop_credit=conn.execute('SELECT debt,credit_limit FROM shops WHERE xa_active_flag=1 AND name=?',(shop_name,)).fetchone()
         if shop_credit and safe_number(shop_credit['credit_limit'])>0 and shop_credit_used(conn, shop_name)+total_sum>safe_number(shop_credit['credit_limit']):
             used_credit=shop_credit_used(conn, shop_name); limit_value=safe_number(shop_credit['credit_limit'])
             conn.rollback(); conn.close()
@@ -3311,7 +3810,7 @@ def agent_webapp(tg_id):
         )
         order_id = cursor.lastrowid
         # Buyurtma do‘konga berilgan bo‘lsa, tashrif ham avtomatik qayd etiladi.
-        ordered_shop = conn.execute('SELECT id FROM shops WHERE name = ?', (shop_name,)).fetchone()
+        ordered_shop = conn.execute('SELECT id FROM shops WHERE xa_active_flag=1 AND name = ?', (shop_name,)).fetchone()
         if ordered_shop:
             visit_now = datetime.now()
             visit_stamp = visit_now.strftime('%Y-%m-%d %H:%M')
@@ -3322,28 +3821,18 @@ def agent_webapp(tg_id):
         log_audit(conn, 'Agent web kabinetidan buyurtma yaratildi', 'order', order_id, f'agent={agent_name}; do‘kon={shop_name}; summa={total_sum}; telegram_id={tg_id}')
         conn.commit()
         
-        try:
-            group_text = (
-                f'📝 <b>YANGI MINI APP BUYURTMA (#{order_id})</b>\n'
-                f"🏪 <b>Do'kon:</b> {shop_name}\n"
-                f'👤 <b>Agent:</b> {agent_name}\n'
-                f'💬 <b>Izoh:</b> {comment}\n'
-                f'💰 <b>Jami summa:</b> {total_sum:,.0f} so\'m\n\n'
-                f'<b>Mahsulotlar:</b>\n{html_escape(items_text)}'
-            )
-            bot.send_message(SEX_GROUP_ID, group_text, parse_mode='HTML')
-        except Exception as e:
-            print('Mini App buyurtmani guruhga yuborish xatosi:', e)
-            
+        shop_info = conn.execute('SELECT phone, region, landmark FROM shops WHERE xa_active_flag=1 AND name=?',(shop_name,)).fetchone()
+        notify_new_order(order_id,shop_name,agent_name,bugun,price_type,excel_cart_items,comment,total_sum,shop_info=dict(shop_info) if shop_info else {})
+
         conn.close()
         return redirect(make_staff_web_url(tg_id))
 
     if agent_territory:
-        shops = conn.execute("SELECT * FROM shops WHERE territory = ? OR territory = '' ORDER BY name", (agent_territory,)).fetchall()
+        shops = conn.execute("SELECT * FROM shops WHERE xa_active_flag=1 AND (territory = ? OR territory = '') ORDER BY name", (agent_territory,)).fetchall()
     else:
-        shops = conn.execute("SELECT * FROM shops ORDER BY name").fetchall()
+        shops = conn.execute("SELECT * FROM shops WHERE xa_active_flag=1 ORDER BY name").fetchall()
         
-    products = conn.execute("SELECT * FROM products ORDER BY name").fetchall()
+    products = conn.execute("SELECT * FROM products WHERE xa_active_flag=1 ORDER BY name").fetchall()
     catalog_items = conn.execute('''SELECT ci.*, p.name AS order_product_name
         FROM catalog_items ci LEFT JOIN products p ON p.id=ci.product_id
         WHERE ci.active=1
@@ -3387,10 +3876,10 @@ def start_order(message):
   user = conn.execute('SELECT territory, role, name FROM users WHERE tg_id = ?', (tg_id,)).fetchone()
   agent_territory = user['territory'] if user and user['territory'] else ''
   agent_name = user['name'] if user else ''
-  is_admin = (tg_id == ADMIN_ID or (user and 'admin' in user['role']))
+  is_admin = (tg_id == get_tenant_admin_id() or (user and 'admin' in user['role']))
   
   if 'Posesheniya' in order_type:
-      shops = conn.execute('SELECT id, name, visit_days, region, territory FROM shops ORDER BY name').fetchall()
+      shops = conn.execute('SELECT id, name, visit_days, region, territory FROM shops WHERE xa_active_flag=1 ORDER BY name').fetchall()
       weekday_names = ['Dushanba','Seshanba','Chorshanba','Payshanba','Juma','Shanba','Yakshanba']
       today_day = weekday_names[datetime.now().weekday()]
       markup = types.ReplyKeyboardMarkup(resize_keyboard=True)
@@ -3417,9 +3906,9 @@ def start_order(message):
       msg = bot.send_message(message.chat.id, "Do'konni tanlang:", reply_markup=markup)
   else:
       if not is_admin and agent_territory:
-        shops = conn.execute('SELECT name FROM shops WHERE territory = ?', (agent_territory,)).fetchall()
+        shops = conn.execute('SELECT name FROM shops WHERE xa_active_flag=1 AND territory = ?', (agent_territory,)).fetchall()
       else:
-        shops = conn.execute('SELECT name FROM shops').fetchall()
+        shops = conn.execute('SELECT name FROM shops WHERE xa_active_flag=1').fetchall()
       conn.close()
       
       markup = types.ReplyKeyboardMarkup(resize_keyboard=True)
@@ -3434,7 +3923,7 @@ def choose_price_type(message):
   if message.text == '🔄 Rolni almashtirish (Sex / Agent / Zavsklad / Ekspeditor)':
     switch_role_menu(message)
     return
-  user_steps[message.from_user.id] = {
+  user_steps[bot_state_key(message.from_user.id)] = {
       'shop_name': message.text,
       'cart': {},
       'price_type': None,
@@ -3455,11 +3944,11 @@ def show_categories_to_agent(message):
     switch_role_menu(message)
     return
   p_type = 'optom' if 'Ulgurji' in message.text else 'chakana'
-  user_steps[message.from_user.id]['price_type'] = p_type
+  user_steps[bot_state_key(message.from_user.id)]['price_type'] = p_type
 
   conn = get_db_connection()
   categories = conn.execute(
-      'SELECT DISTINCT category FROM products'
+      'SELECT DISTINCT category FROM products WHERE xa_active_flag=1'
   ).fetchall()
   conn.close()
 
@@ -3487,17 +3976,17 @@ def choose_product_category(message):
     return
 
   cat_name = message.text.replace('📁 ', '').strip()
-  user_steps[message.from_user.id]['current_category'] = cat_name
+  user_steps[bot_state_key(message.from_user.id)]['current_category'] = cat_name
 
   conn = get_db_connection()
   prods = conn.execute(
-      'SELECT name FROM products WHERE category = ?', (cat_name,)
+      'SELECT name FROM products WHERE xa_active_flag=1 AND category = ?', (cat_name,)
   ).fetchall()
   conn.close()
 
   if not prods:
     conn = get_db_connection()
-    prods = conn.execute('SELECT name FROM products').fetchall()
+    prods = conn.execute('SELECT name FROM products WHERE xa_active_flag=1').fetchall()
     conn.close()
 
   markup = types.ReplyKeyboardMarkup(resize_keyboard=True)
@@ -3525,7 +4014,7 @@ def ask_quantity_or_navigation(message):
 
   conn = get_db_connection()
   p_check = conn.execute(
-      'SELECT id FROM products WHERE name = ?', (message.text,)
+      'SELECT id FROM products WHERE xa_active_flag=1 AND name = ?', (message.text,)
   ).fetchone()
   conn.close()
 
@@ -3537,7 +4026,7 @@ def ask_quantity_or_navigation(message):
     choose_product_category(message)
     return
 
-  user_steps[message.from_user.id]['current_product'] = message.text
+  user_steps[bot_state_key(message.from_user.id)]['current_product'] = message.text
   msg = bot.send_message(
       message.chat.id,
       f"🔢 <b>{message.text}</b> miqdorini kiriting:",
@@ -3551,7 +4040,7 @@ def show_categories_to_agent_again(message):
   uid = message.from_user.id
   conn = get_db_connection()
   categories = conn.execute(
-      'SELECT DISTINCT category FROM products'
+      'SELECT DISTINCT category FROM products WHERE xa_active_flag=1'
   ).fetchall()
   conn.close()
 
@@ -3571,14 +4060,14 @@ def add_to_cart(message):
   uid = message.from_user.id
   try:
     qty = float(message.text)
-    p_name = user_steps[uid]['current_product']
-    user_steps[uid]['cart'][p_name] = qty
+    p_name = user_steps[bot_state_key(uid)]['current_product']
+    user_steps[bot_state_key(uid)]['cart'][p_name] = qty
     bot.send_message(message.chat.id, f'📥 Qo\'shildi: {p_name} - {qty}')
 
-    cat_name = user_steps[uid].get('current_category', 'Boshqa')
+    cat_name = user_steps[bot_state_key(uid)].get('current_category', 'Boshqa')
     conn = get_db_connection()
     prods = conn.execute(
-        'SELECT name FROM products WHERE category = ?', (cat_name,)
+        'SELECT name FROM products WHERE xa_active_flag=1 AND category = ?', (cat_name,)
     ).fetchall()
     conn.close()
 
@@ -3601,7 +4090,7 @@ def add_to_cart(message):
 
 def ask_order_comment(message):
   uid = message.from_user.id
-  data = user_steps.get(uid)
+  data = user_steps.get(bot_state_key(uid))
   if not data or not data.get('cart'):
     bot.send_message(
         message.chat.id, "Savat bo'sh!", reply_markup=get_main_menu('agent')
@@ -3620,7 +4109,7 @@ def ask_order_comment(message):
 def finish_order_with_comment(message):
   uid = message.from_user.id
   comment = message.text if message.text else ''
-  data = user_steps.get(uid)
+  data = user_steps.get(bot_state_key(uid))
 
   if not data or not data['cart']:
     bot.send_message(
@@ -3635,7 +4124,7 @@ def finish_order_with_comment(message):
 
   for p_name, qty in data['cart'].items():
     prod = conn.execute(
-        'SELECT optom_price, chakana_price, cost_price, stock, id FROM products WHERE name ='
+        'SELECT optom_price, chakana_price, cost_price, stock, id FROM products WHERE xa_active_flag=1 AND name ='
         ' ?',
         (p_name,),
     ).fetchone()
@@ -3666,7 +4155,9 @@ def finish_order_with_comment(message):
     excel_cart_items.append({'name': p_name, 'qty': qty, 'price': price})
 
   shop_name = data['shop_name']
-  shop_credit = conn.execute('SELECT debt, credit_limit FROM shops WHERE name=?', (shop_name,)).fetchone()
+  shop_credit = conn.execute('SELECT debt, credit_limit FROM shops WHERE xa_active_flag=1 AND name=?', (shop_name,)).fetchone()
+  if not shop_credit:
+    conn.rollback(); conn.close(); bot.send_message(message.chat.id,'Do‘kon nofaol yoki mavjud emas'); return
   if shop_credit and safe_number(shop_credit['credit_limit']) > 0 and shop_credit_used(conn, shop_name) + total_sum > safe_number(shop_credit['credit_limit']):
     used_credit = shop_credit_used(conn, shop_name)
     limit_value = safe_number(shop_credit['credit_limit'])
@@ -3687,7 +4178,7 @@ def finish_order_with_comment(message):
       (shop_name, agent_name, total_sum, items_text, bugun, p_type, comment, cost_total),
   )
   order_id = cursor.lastrowid
-  ordered_shop = conn.execute('SELECT id, phone, region, landmark FROM shops WHERE name=?', (shop_name,)).fetchone()
+  ordered_shop = conn.execute('SELECT id, phone, region, landmark FROM shops WHERE xa_active_flag=1 AND name=?', (shop_name,)).fetchone()
   shop_phone = (ordered_shop['phone'] or '').strip() if ordered_shop else ''
   shop_region = (ordered_shop['region'] or '').strip() if ordered_shop else ''
   shop_landmark = (ordered_shop['landmark'] or '').strip() if ordered_shop else ''
@@ -3700,79 +4191,19 @@ def finish_order_with_comment(message):
   conn.commit()
   conn.close()
 
-  admin_excel_file = None
-  group_excel_file = None
-
   try:
-    admin_excel_file = create_excel_invoice(
-        order_id,
-        data['shop_name'],
-        agent_name,
-        bugun,
-        p_type,
-        excel_cart_items,
-        comment,
-    )
+    bot.send_message(message.chat.id, f'✅ Buyurtma qabul qilindi! Jami: {total_sum:,.0f} so‘m', reply_markup=get_main_menu('agent'))
+  except Exception:
+    app.logger.warning('Agent order confirmation failed: %s',order_id)
+  notify_new_order(order_id,shop_name,agent_name,bugun,p_type,excel_cart_items,comment,total_sum,shop_info={'phone':shop_phone,'region':shop_region,'landmark':shop_landmark})
 
-    bot.send_message(
-        message.chat.id,
-        f'✅ Buyurtma qabul qilindi! Jami: {total_sum:,.0f} so\'m',
-        reply_markup=get_main_menu('agent'),
-    )
-    bot.send_message(
-        ADMIN_ID,
-        f"🔔 YANGI BUYURTMA (#{order_id}):\n\nDo'kon: {data['shop_name']}\n"
-        f"📍 Orientir: {shop_landmark or 'Kiritilmagan'}\n"
-        f"🗺 Hudud: {shop_region or 'Kiritilmagan'}\n"
-        f"☎️ Telefon: {shop_phone or 'Kiritilmagan'}\n"
-        f"Summa: {total_sum:,.0f} so'm\nIzoh: {comment}",
-    )
-
-    with open(admin_excel_file, 'rb') as doc:
-      bot.send_document(ADMIN_ID, doc, caption=f'📄 Nakladnoy (#{order_id})')
-
-    group_text = (
-        f'📝 <b>YANGI BUYURTMA (#{order_id})</b>\n'
-        f"🏪 <b>Do'kon:</b> {html_escape(str(data['shop_name']))}\n"
-        f'📍 <b>Orientir:</b> {html_escape(shop_landmark or "Kiritilmagan")}\n'
-        f'🗺 <b>Hudud:</b> {html_escape(shop_region or "Kiritilmagan")}\n'
-        f'☎️ <b>Telefon:</b> {html_escape(shop_phone or "Kiritilmagan")}\n'
-        f'👤 <b>Agent:</b> {html_escape(str(agent_name))}\n'
-        f'💬 <b>Izoh:</b> {html_escape(str(comment))}\n'
-        f'💰 <b>Jami summa:</b> {total_sum:,.0f} so\'m\n\n'
-        f'<b>Mahsulotlar:</b>\n{items_text}'
-    )
-    bot.send_message(SEX_GROUP_ID, group_text, parse_mode='HTML')
-
-    group_excel_file = create_excel_invoice(
-        order_id,
-        data['shop_name'],
-        agent_name,
-        bugun,
-        p_type,
-        excel_cart_items,
-        comment,
-    )
-    with open(group_excel_file, 'rb') as doc_group:
-      bot.send_document(
-          SEX_GROUP_ID, doc_group, caption=f'📄 Nakladnoy (#{order_id})'
-      )
-
-  except Exception as e:
-    print('Buyurtmani yuborish xatosi:', e)
-
-  finally:
-    if admin_excel_file and os.path.exists(admin_excel_file):
-      os.remove(admin_excel_file)
-    if group_excel_file and os.path.exists(group_excel_file):
-      os.remove(group_excel_file)
-
-  if uid in user_steps:
-    del user_steps[uid]
+  if bot_state_key(uid) in user_steps:
+    del user_steps[bot_state_key(uid)]
 
 
 @bot.message_handler(func=lambda message: message.text == "📝 Ro'yxatdan o'tish")
 def register_start(message):
+  if xa_shop_start(message): return
   msg = bot.send_message(message.chat.id, 'Ismingizni kiriting:')
   bot.register_next_step_handler(msg, process_register_name)
 
@@ -3783,16 +4214,76 @@ def process_register_name(message):
   bot.register_next_step_handler(msg, lambda m: save_pending_user(m, name))
 
 
+def xa_phone_key(value):
+  digits = re.sub(r'[^0-9]', '', str(value or ''))
+  if len(digits) == 12 and digits.startswith('998'): return digits[3:]
+  return digits if len(digits) == 9 else ''
+
+
 def save_pending_user(message, name):
+  if message.chat.type != 'private': return
+  phone = str(message.text or '').strip()
+  if not xa_phone_key(phone):
+    msg = bot.send_message(message.chat.id, 'Telefon raqamini +998901234567 shaklida kiriting:')
+    bot.register_next_step_handler(msg, lambda m: save_pending_user(m, name))
+    return
   conn = get_db_connection()
-  conn.execute(
-      "INSERT OR REPLACE INTO users (tg_id, name, phone, role) VALUES (?, ?, ?, 'pending')",
-      (message.from_user.id, name, message.text),
-  )
-  conn.commit()
-  conn.close()
-  bot.send_message(message.chat.id, "⏳ Admin tasdig'i kutilmoqda.")
-  bot.send_message(ADMIN_ID, f'🔔 Yangi ro\'yxatdan o\'tgan: {name} ({message.text})')
+  try:
+    conn.execute("INSERT INTO users (tg_id,name,phone,role) VALUES (?,?,?,'pending') ON CONFLICT(tg_id) DO UPDATE SET name=excluded.name,phone=excluded.phone WHERE users.role='pending'", (message.from_user.id, str(name or '')[:150], phone))
+    conn.commit()
+  finally: conn.close()
+  bot.send_message(message.chat.id, "So‘rov yuborildi. Web paneldagi Agentlar bo‘limida admin tasdiqlaydi. Keyin /start bosing.")
+
+
+def xa_move_agent_id(conn, old_id, new_id):
+  for table,col in [('apk_accounts','agent_id'),('apk_orders','agent_id'),('staff_locations','tg_id'),('agent_kpi','agent_id'),('xa_visit_evidence','agent_id'),('xa_delivery_accounts','staff_id'),('xa_delivery_assign','staff_id'),('xa_delivery_receipts','staff_id'),('xa_delivery_events','staff_id')]:
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
+      conn.execute(f'UPDATE {table} SET {col}=? WHERE {col}=?', (new_id,old_id))
+  conn.execute('CREATE TABLE IF NOT EXISTS xa_agent_id_alias(old_id INTEGER PRIMARY KEY,new_id INTEGER NOT NULL)')
+  conn.execute('UPDATE xa_agent_id_alias SET new_id=? WHERE new_id=?',(new_id,old_id))
+  conn.execute('INSERT OR REPLACE INTO xa_agent_id_alias VALUES (?,?)',(old_id,new_id))
+
+
+@app.context_processor
+def xa_registration_panel():
+  if request.endpoint != 'index' or not session.get('logged_in') or session.get('role') != 'admin' or not session.get('tenant_id'):
+    return {'xa_registration': None}
+  c = get_db_connection()
+  try:
+    pending = c.execute("SELECT * FROM users WHERE role='pending' ORDER BY name").fetchall()
+    agents = c.execute("SELECT * FROM users WHERE role='agent' AND tg_id>=8000000000000000000 ORDER BY name").fetchall()
+    return {'xa_registration': {'rows': [(r,[a for a in agents if xa_phone_key(r['phone']) and xa_phone_key(r['phone'])==xa_phone_key(a['phone'])]) for r in pending], 'csrf':session.setdefault('xa_reg_csrf',uuid.uuid4().hex)}}
+  finally: c.close()
+
+
+@app.post('/approve_agent_request')
+def xa_approve_registration():
+  from flask import flash
+  if not session.get('logged_in') or session.get('role')!='admin' or not session.get('tenant_id'): abort(403)
+  if not session.get('xa_reg_csrf') or not hmac.compare_digest(session['xa_reg_csrf'],request.form.get('csrf','')): abort(403)
+  c=apk_db(session['tenant_id'])
+  try:
+    c.execute('BEGIN IMMEDIATE')
+    uid=int(request.form['uid']); action=request.form.get('action')
+    r=c.execute("SELECT * FROM users WHERE tg_id=? AND role='pending'",(uid,)).fetchone()
+    if not r or uid==get_tenant_admin_id(): raise ValueError('So‘rov mavjud emas')
+    if action=='reject': c.execute('DELETE FROM users WHERE tg_id=?',(uid,))
+    elif action=='link':
+      aid=int(request.form['agent']); a=c.execute("SELECT * FROM users WHERE tg_id=? AND role='agent'",(aid,)).fetchone()
+      if not a or aid<8000000000000000000 or not xa_phone_key(r['phone']) or xa_phone_key(r['phone'])!=xa_phone_key(a['phone']): raise ValueError('Agent yoki telefon mos emas')
+      c.execute('DELETE FROM users WHERE tg_id=?',(uid,))
+      xa_move_agent_id(c,aid,uid)
+      c.execute('UPDATE users SET tg_id=? WHERE tg_id=?',(uid,aid))
+    elif action=='new':
+      if any(xa_phone_key(r['phone']) and xa_phone_key(r['phone'])==xa_phone_key(a['phone']) for a in c.execute("SELECT phone FROM users WHERE role!='pending'")): raise ValueError('Telefon mavjud. Avval mavjud agentga biriktiring.')
+      c.execute("UPDATE users SET role='agent' WHERE tg_id=?",(uid,))
+    else: raise ValueError('Amal noto‘g‘ri')
+    log_audit(c,'Telegram registratsiya','agent',uid,action)
+    c.commit(); flash('So‘rov bajarildi.', 'success')
+  except (ValueError,KeyError,sqlite3.IntegrityError) as e:
+    c.rollback(); flash(str(e),'danger')
+  finally: c.close()
+  return redirect('/workspace#tab-agents')
 
 
 @bot.message_handler(func=lambda message: message.text == '📜 Mening Buyurtmalarim')
@@ -3871,7 +4362,39 @@ HTML_TEMPLATE = """
     }
     .table-responsive { width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; }
     table.table { white-space: nowrap; }
-    </style>
+    
+    /* XA workspace V7: presentation only */
+    :root{--bg-main:#f1f5f9;--sidebar-bg:#12243b;--primary-color:#2563eb}
+    .app-shell>.flex-grow-1{min-width:0}
+    .sidebar{width:220px;position:sticky;top:0;height:100vh;min-height:0;overflow-y:auto;flex-wrap:nowrap;background:linear-gradient(165deg,#12243b,#203b58)}
+    .sidebar .nav-link{text-align:left;display:flex;align-items:center;gap:12px;font-size:13px;padding:12px 14px;margin:3px 12px;color:#d0dcea;white-space:normal}
+    .sidebar .nav-link i{display:inline-block;font-size:18px;margin:0;flex-shrink:0}
+    .sidebar .nav-link.active{background:#2563eb;box-shadow:0 4px 12px #0002}
+    .brand-logo-container{padding:25px 12px 20px}.brand-xa{font-family:system-ui;font-style:normal;letter-spacing:-2px;font-size:40px}.brand-line{background:#e6b968}.brand-name{font-size:11px;letter-spacing:3px}
+    .top-bar{flex-wrap:wrap;gap:14px;padding:18px 24px;background:#fff}.top-bar>div:last-child{flex-wrap:wrap;max-width:100%}
+    .xa-hero{background:linear-gradient(115deg,#142b46,#244e76);color:white;padding:26px;border-radius:20px;margin-bottom:22px;box-shadow:0 8px 24px #142b461a}
+    .xa-hero h1{font-size:clamp(22px,3vw,32px);font-weight:750;margin:6px 0}.xa-hero p{color:#d9e6f4;margin:0}.xa-eyebrow{font-size:11px;letter-spacing:2px;color:#f3ce88;font-weight:700}
+    .xa-quick{display:grid;grid-template-columns:repeat(auto-fit,minmax(135px,1fr));gap:12px;margin-bottom:24px}.xa-quick button,.xa-quick a{display:flex;align-items:center;gap:10px;text-align:left;padding:14px;background:white;border:1px solid #dce5ef;border-radius:12px;color:#244363;text-decoration:none;font-weight:650;font-size:13px}.xa-quick i{font-size:19px;color:#2563eb}.xa-quick button:hover,.xa-quick a:hover{border-color:#2563eb;background:#eff6ff}
+    .card-glass,.card{border-radius:16px;box-shadow:0 5px 18px #142b4609;border-color:#e0e7ef}.stat-box{background:white!important;color:#172b45;border:1px solid #e0e7ef;border-top:4px solid #2563eb;min-height:112px}.stat-green{border-top-color:#059669}.stat-red{border-top-color:#dc2626}.stat-box .text-white-50{color:#52647a!important}.stat-box h2{font-size:clamp(20px,2.3vw,29px);overflow-wrap:anywhere}.table-custom th{background:#edf3f9;color:#344b65}.table td,.table th{padding:.75rem}.btn,.form-control,.form-select{border-radius:9px}.btn-primary{background:#2563eb;border-color:#2563eb}.form-control:focus,.form-select:focus{box-shadow:0 0 0 3px #2563eb22}.tab-pane h6{letter-spacing:.1px}
+    @media(max-width:768px){.sidebar{position:sticky;top:0;z-index:1020;height:auto;overflow-x:auto;overflow-y:hidden;flex-wrap:nowrap!important}.sidebar .nav-link{flex-direction:column;gap:4px;text-align:center;white-space:nowrap;font-size:11px;margin:2px;padding:9px 10px}.sidebar .nav-link i{font-size:18px}.xa-hero{padding:18px}.xa-quick{grid-template-columns:repeat(2,minmax(0,1fr))}.top-bar{padding:12px}.stat-box{min-height:0}.card-glass canvas{max-width:100%}}
+    @media(prefers-reduced-motion:reduce){.sidebar .nav-link{transition:none}}
+
+/* Xoji Aka corporate web theme */
+:root{--xa-navy:#12243b;--xa-gold:#e6b968;--xa-ink:#203b58;--xa-bg:#f0f4f9}
+body{background:var(--xa-bg);color:var(--xa-navy)}
+.sidebar{background:linear-gradient(170deg,#12243b,#203b58);scrollbar-width:thin}
+.sidebar .nav-link.active{background:#304d6b;color:#fff;box-shadow:inset 3px 0 #e6b968}
+.sidebar .nav-link:hover{background:#ffffff14;color:white}
+.top-bar{border-bottom:1px solid #dce5ef;box-shadow:0 3px 12px #12243b08}
+.xa-hero{background:linear-gradient(120deg,#12243b,#203b58);border-bottom:3px solid #e6b968}
+.xa-quick button:hover,.xa-quick a:hover{border-color:#b68a43;background:#fffaf0}
+.btn-primary{background:#203b58;border-color:#203b58}.btn-primary:hover{background:#12243b;border-color:#12243b}
+.card-glass,.card{border-radius:18px;box-shadow:0 6px 24px #12243b0a}
+.stat-box{border-top-color:#b68a43}.stat-green{border-top-color:#059669}.stat-red{border-top-color:#dc2626}
+.table-custom th{background:#e8eef5;color:#203b58}.table tbody tr:hover{background:#f6f9fc}
+button:focus-visible,a:focus-visible{outline:3px solid #b68a43;outline-offset:2px}
+@media(max-width:768px){.app-shell{flex-direction:column}.sidebar{width:100%;max-width:100%;flex-direction:row!important;align-items:center}.sidebar .brand-logo-container{padding:8px 12px;flex-shrink:0}.sidebar .brand-xa{font-size:24px}.sidebar .brand-line{width:35px}.sidebar .brand-name{font-size:8px}.sidebar .nav-link{flex-shrink:0}.top-bar form{max-width:100%}.top-bar form input{max-width:65vw}.xa-quick{gap:8px}}
+</style>
 </head>
 <body>
 <div class="app-shell d-flex">
@@ -3882,37 +4405,46 @@ HTML_TEMPLATE = """
             <div class="brand-name">Xoji Aka</div>
         </div>
         <button class="nav-link active" data-bs-toggle="pill" data-bs-target="#tab-dashboard" type="button"><i class="bi bi-grid-fill"></i>Bosh Panel</button>
-        <button class="nav-link" data-bs-toggle="pill" data-bs-target="#tab-orders" type="button"><i class="bi bi-cart-fill"></i>Buyurtmalar</button>
-        <button class="nav-link" data-bs-toggle="pill" data-bs-target="#tab-inventory" type="button"><i class="bi bi-boxes"></i>Sklad</button>
-        <button class="nav-link" data-bs-toggle="pill" data-bs-target="#tab-clients" type="button"><i class="bi bi-shop"></i>Do'konlar</button>
-        <button class="nav-link" data-bs-toggle="pill" data-bs-target="#tab-agents" type="button"><i class="bi bi-people-fill"></i>Agentlar</button>
-        <button class="nav-link" data-bs-toggle="pill" data-bs-target="#tab-kassa" type="button"><i class="bi bi-wallet2"></i>Kassa</button>
-        <button class="nav-link" data-bs-toggle="pill" data-bs-target="#tab-reports" type="button"><i class="bi bi-file-earmark-bar-graph"></i>Hisobot</button>
-        <button class="nav-link" data-bs-toggle="pill" data-bs-target="#tab-catalog" type="button"><i class="bi bi-images"></i>Katalog</button>
-        <a class="nav-link text-decoration-none" href="/business_plus?section=finance"><i class="bi bi-cash-stack"></i>Moliyaviy</a>
+        {% if "orders" in xa_enabled %}<button class="nav-link" data-bs-toggle="pill" data-bs-target="#tab-orders" type="button"><i class="bi bi-cart-fill"></i>Buyurtmalar</button>{% endif %}
+        {% if "inventory" in xa_enabled %}<button class="nav-link" data-bs-toggle="pill" data-bs-target="#tab-inventory" type="button"><i class="bi bi-boxes"></i>Sklad</button>{% endif %}
+        {% if "clients" in xa_enabled %}<button class="nav-link" data-bs-toggle="pill" data-bs-target="#tab-clients" type="button"><i class="bi bi-shop"></i>Do'konlar</button>{% endif %}
+        {% if "agents" in xa_enabled %}<button class="nav-link" data-bs-toggle="pill" data-bs-target="#tab-agents" type="button"><i class="bi bi-people-fill"></i>Agentlar</button>{% endif %}
+        {% if "kassa" in xa_enabled %}<button class="nav-link" data-bs-toggle="pill" data-bs-target="#tab-kassa" type="button"><i class="bi bi-wallet2"></i>Kassa</button>{% endif %}
+        {% if "reports" in xa_enabled %}<button class="nav-link" data-bs-toggle="pill" data-bs-target="#tab-reports" type="button"><i class="bi bi-file-earmark-bar-graph"></i>Hisobot</button>{% endif %}
+        {% if "catalog" in xa_enabled %}<button class="nav-link" data-bs-toggle="pill" data-bs-target="#tab-catalog" type="button"><i class="bi bi-images"></i>Katalog</button>{% endif %}
+        {% if "kassa" in xa_enabled %}<a class="nav-link text-decoration-none" href="/business_plus?section=finance"><i class="bi bi-cash-stack"></i>Moliyaviy</a>{% endif %}
+        {% if "telegram" in xa_enabled %}<a class="nav-link text-decoration-none" href="/telegram-bot"><i class="bi bi-telegram"></i>Telegram bot</a>{% endif %}
     </div>
     <div class="flex-grow-1">
         <div class="top-bar d-flex justify-content-between align-items-center">
-            <div class="fw-bold text-dark fs-6"><i class="bi bi-shield-check text-primary me-2"></i>Boshqaruv Markazi</div>
+            <div class="fw-bold text-dark fs-6"><i class="bi bi-shield-check text-primary me-2"></i>{{ xa_company_name }} — Boshqaruv Markazi</div>
             <div class="d-flex align-items-center gap-2">
+                <a href="/telegram-bot" class="btn btn-sm btn-outline-primary fw-bold">🤖 Bot sozlamasi</a>
                 <a href="/logout" class="btn btn-sm btn-outline-danger fw-bold"><i class="bi bi-box-arrow-right me-1"></i>Chiqish</a>
                 <form method="GET" action="/global_search" class="d-flex gap-1 m-0"><input class="form-control form-control-sm" name="q" placeholder="Do‘kon, mahsulot, buyurtma..." style="width:210px" required><button class="btn btn-sm btn-outline-primary">Qidirish</button></form>
                 <a href="/audit_history" class="btn btn-sm btn-outline-dark">📜 Harakatlar tarixi</a><a href="/rahbar_mobile" class="btn btn-sm btn-outline-primary">📱 Rahbar mobil paneli</a>
                 <a id="exportCurrentPage" href="/export_excel" class="btn btn-sm btn-success fw-bold"><i class="bi bi-file-earmark-excel me-1"></i>Shu sahifani Excelga olish</a>
                 
-                <form method="GET" action="/" class="d-flex align-items-center gap-1 m-0 bg-light p-1 rounded border">
+                <form method="GET" action="/workspace" class="d-flex align-items-center gap-1 m-0 bg-light p-1 rounded border">
                     <span class="text-muted small px-1">Dan:</span>
                     <input type="date" name="start_date" value="{{ start_date }}" class="form-control form-control-sm" style="width: 130px;">
                     <span class="text-muted small px-1">Gacha:</span>
                     <input type="date" name="end_date" value="{{ end_date }}" class="form-control form-control-sm" style="width: 130px;">
                     <button type="submit" class="btn btn-sm btn-primary">Saralash</button>
-                    <a href="/" class="btn btn-sm btn-light border" title="Tozalash">✕</a>
+                    <a href="/workspace#tab-dashboard" class="btn btn-sm btn-light border" title="Tozalash">✕</a>
                 </form>
             </div>
         </div>
         <div class="p-4">
             <div class="tab-content">
-                <div class="tab-pane fade show active" id="tab-dashboard">
+                <div class="tab-pane fade" id="tab-subscription">{{ xa_billing|safe }}</div>
+                <div class="tab-pane fade show active" id="tab-dashboard">{% if xa_insights %}<details class="card p-3 mb-3"><summary>Aqlli ogohlantirishlar</summary><p>Bugun yetkazilgan buyurtmalar: {{'{:,.0f}'.format(xa_insights.sales)}} so‘m</p><b>Qoldig‘i 5 yoki kam mahsulotlar</b>{% for p in xa_insights.low %}<p>{{p.name}} — {{p.stock}}</p>{% endfor %}<b>Eng katta qarzdorliklar</b>{% for d in xa_insights.debts %}<p>{{d.name}} — {{d.debt}} so‘m</p>{% endfor %}</details>{% endif %}
+                    <div class="xa-hero"><div class="xa-eyebrow">Xoji Aka · WORKSPACE V7</div><h1>{{ xa_company_name }}</h1><p>Biznesingizning yagona boshqaruv markazi · {{ start_date }} — {{ end_date }}</p></div>
+                    <div class="xa-quick">
+                    {% if 'orders' in xa_enabled %}<button type="button" onclick="document.querySelector('[data-bs-target=&quot;#tab-orders&quot;]').click()"><i class="bi bi-cart-plus"></i>Buyurtmalar</button>{% endif %}
+                    {% if 'inventory' in xa_enabled %}<button type="button" onclick="document.querySelector('[data-bs-target=&quot;#tab-inventory&quot;]').click()"><i class="bi bi-box-seam"></i>Ombor</button>{% endif %}
+                    {% if 'clients' in xa_enabled %}<button type="button" onclick="document.querySelector('[data-bs-target=&quot;#tab-clients&quot;]').click()"><i class="bi bi-shop"></i>Do‘konlar</button>{% endif %}
+                    </div>
                     <div class="row g-4 mb-4">
                         <div class="col-md-4">
                             <div class="stat-box stat-blue shadow-sm">
@@ -3944,7 +4476,7 @@ HTML_TEMPLATE = """
                         {% for a in month_agent_rank_rows %}<tr><td>{{ loop.index }}</td><td class="fw-semibold">{{ a.agent }}</td><td>{{ a.orders_count }} ta</td><td class="text-end fw-bold">{{ '{:,.0f}'.format(a.revenue) }} so‘m</td></tr>{% else %}<tr><td colspan="4" class="text-center text-muted">Joriy oyda agent buyurtmalari yo‘q.</td></tr>{% endfor %}
                         </tbody></table></div>
                     </div>
-                    <div class="card-glass p-3 mb-4 border-start border-4 border-warning"><div class="d-flex justify-content-between align-items-center flex-wrap gap-2"><h6 class="fw-bold mb-0">🔔 Boshqaruv ogohlantirishlari</h6><span class="badge bg-warning text-dark">{{ dashboard_alert_count }} ta e’tibor talab qiladi</span></div><div class="row g-2 mt-1"><div class="col-md-4"><a class="text-decoration-none" href="/#tab-inventory">📦 Kam qoldiq: <b>{{dashboard_low_products|length}}</b></a></div><div class="col-md-4">⏳ 30 kun ichida muddati tugaydigan partiyalar: <b>{{dashboard_batches|length}}</b></div><div class="col-md-3">🏪 Kechikkan do‘kon tashriflari: <b>{{overdue_visits_count}}</b></div><div class="col-md-3">💳 Katta qarzdor do‘konlar: <b>{{dashboard_large_debts|length}}</b></div></div>{% if dashboard_large_debts %}<div class="mt-2 small"><b>Qarz chegarasi: {{"{:,.0f}".format(large_debt_threshold)}} so‘m</b>{% for d in dashboard_large_debts[:5] %}<div class="text-danger">{{d.name}} — {{"{:,.0f}".format(d.debt)}} so‘m</div>{% endfor %}</div>{% endif %}</div>
+                    <div class="card-glass p-3 mb-4 border-start border-4 border-warning"><div class="d-flex justify-content-between align-items-center flex-wrap gap-2"><h6 class="fw-bold mb-0">🔔 Boshqaruv ogohlantirishlari</h6><span class="badge bg-warning text-dark">{{ dashboard_alert_count }} ta e’tibor talab qiladi</span></div><div class="row g-2 mt-1"><div class="col-md-4"><a class="text-decoration-none" href="/workspace#tab-inventory">📦 Kam qoldiq: <b>{{dashboard_low_products|length}}</b></a></div><div class="col-md-4">⏳ 30 kun ichida muddati tugaydigan partiyalar: <b>{{dashboard_batches|length}}</b></div><div class="col-md-3">🏪 Kechikkan do‘kon tashriflari: <b>{{overdue_visits_count}}</b></div><div class="col-md-3">💳 Katta qarzdor do‘konlar: <b>{{dashboard_large_debts|length}}</b></div></div>{% if dashboard_large_debts %}<div class="mt-2 small"><b>Qarz chegarasi: {{"{:,.0f}".format(large_debt_threshold)}} so‘m</b>{% for d in dashboard_large_debts[:5] %}<div class="text-danger">{{d.name}} — {{"{:,.0f}".format(d.debt)}} so‘m</div>{% endfor %}</div>{% endif %}</div>
                     <div class="row g-4">
                         <div class="col-md-5">
                             <div class="card-glass p-4 h-100 d-flex flex-column align-items-center justify-content-center">
@@ -4006,7 +4538,7 @@ HTML_TEMPLATE = """
                                         <input type="text" id="orderShopSearchInput" class="form-control form-control-sm mb-2" placeholder="Do'kon nomidan qidirish..." onkeyup="filterShopDropdown()">
                                         <select name="shop_name" id="orderShopSelect" class="form-select" required>
                                             <option value="">-- Do'konni tanlang --</option>
-                                            {% for s in shops %}<option value="{{ s['name'] }}">{{ s['name'] }} ({{ s['region'] }})</option>{% endfor %}
+                                            {% for s in shops if s.xa_active_flag %}<option value="{{ s['name'] }}">{{ s['name'] }} ({{ s['region'] }})</option>{% endfor %}
                                         </select>
                                     </div>
                                     <div class="mb-3">
@@ -4029,7 +4561,7 @@ HTML_TEMPLATE = """
                                                 <input type="text" class="form-control form-control-sm mb-1 product-search-input" placeholder="Tovar qidirish..." onkeyup="filterProductDropdown(this)">
                                                 <select name="product_name" class="form-select form-select-sm product-select-dropdown" required>
                                                     <option value="">-- Tovar tanlang --</option>
-                                                    {% for p in products %}<option value="{{ p['name'] }}">{{ p['name'] }} (Sklad: {{ p['stock'] }}) - {{ "{:,.0f}".format(p['optom_price']) }} so'm</option>{% endfor %}
+                                                    {% for p in products if p.xa_active_flag %}<option value="{{ p['name'] }}">{{ p['name'] }} (Sklad: {{ p['stock'] }}) - {{ "{:,.0f}".format(p['optom_price']) }} so'm</option>{% endfor %}
                                                 </select>
                                             </div>
                                             <div class="col-4"><input type="number" step="any" name="qty" class="form-control form-control-sm" placeholder="Miqdor" value="1" required></div>
@@ -4048,6 +4580,9 @@ HTML_TEMPLATE = """
                                     <input type="text" id="selectedIdsInput" name="ids" class="form-control form-control-sm" placeholder="Tanlangan buyurtmalar" required readonly style="min-width:150px;flex:1">
                                     <select name="kind" class="form-select form-select-sm" style="max-width:220px"><option value="shops">Do‘konlar bo‘yicha alohida</option><option value="warehouse">Zavsklad uchun yig‘indi</option></select>
                                     <button type="submit" class="btn btn-sm btn-dark text-nowrap">Nakladnoy chop etish</button>
+                                </form>
+                                <form action="/update_status/0" method="POST" class="d-flex flex-wrap gap-2 mt-2" onsubmit="return confirm('Tanlangan buyurtmalar statusi o‘zgartirilsinmi?')">
+                                  <input type="hidden" name="ids" id="v6StatusIds"><select name="status" class="form-select form-select-sm w-auto"><option>Otgruzka</option><option>Yetkazildi</option><option>Yangi</option><option>Bekor</option></select><input name="reason" required placeholder="Sabab" class="form-control form-control-sm w-auto"><button class="btn btn-sm btn-primary">Tanlangan statuslarni saqlash</button>
                                 </form>
                                 <form action="/bulk_order_payments" method="POST" id="bulkPaymentForm" class="d-flex gap-2 align-items-center mt-2 flex-wrap" onsubmit="return confirm('Tanlangan buyurtmalar bo‘yicha kiritilgan to‘lovlarni kassaga yozamizmi?')">
                                     <input type="hidden" name="ids" id="paymentSelectedIds">
@@ -4091,7 +4626,7 @@ HTML_TEMPLATE = """
                                                     <div class="fw-bold text-primary mb-1">Jami: {{ "{:,.0f}".format(o['total_sum']) }} so'm</div>
                                                     {% if o['status'] == 'Yetkazildi' %}
                                                     <div class="small text-success">Kirim: {{ "{:,.0f}".format(o['paid_amount']) }} | Qoldiq: {{ "{:,.0f}".format(o['remaining_amount']) }}</div>
-                                                    <input type="number" min="0" max="{{ o['remaining_amount'] }}" step="any" name="payment_{{ o['id'] }}" form="bulkPaymentForm" class="form-control form-control-sm mt-1 order-payment-input" data-order-id="{{ o['id'] }}" placeholder="Kassaga kirim summasi" style="max-width:190px">
+                                                    <input type="number" min="0" max="{{ o['remaining_amount'] }}" step="any" name="payment_{{ o['id'] }}" form="bulkPaymentForm" class="form-control form-control-sm mt-1 order-payment-input" data-order-id="{{ o['id'] }}" placeholder="Kassaga kirim summasi" style="max-width:190px"><button type="button" class="btn btn-sm btn-outline-secondary" title="Qoldiqni to‘ldirish" onclick="this.previousElementSibling.value=this.previousElementSibling.max">▾</button> <button form="bulkPaymentForm" name="single_id" value="{{o.id}}" class="btn btn-sm btn-success">Kirim</button>
                                                     {% endif %}
                                                     <details>
                                                         <summary class="text-secondary small" style="cursor: pointer;">Tafsilotni ko'rish</summary>
@@ -4113,7 +4648,9 @@ HTML_TEMPLATE = """
                                                 <td>
                                                     {% if o['status'] == 'Yangi' %}
                                                     <button type="button" class="btn btn-sm btn-outline-primary py-0 px-2 mb-1 w-100" style="font-size: 11px;" onclick='openEditOrderModal({{ o["id"]|tojson }}, {{ o["shop_name"]|tojson }}, {{ (o["discount"] or 0)|tojson }}, {{ o["comment"]|tojson }}, {{ (o["price_type"] or "optom")|tojson }}, {{ o["items_text"]|tojson }})'> <i class="bi bi-pencil"></i> Tahrir </button>
-                                                    <form action="/update_status/{{ o['id'] }}" method="POST" class="d-flex gap-1 mb-1">
+                                                    {% endif %}
+                                                    <form action="/update_status/{{ o['id'] }}" method="POST" class="d-flex gap-1 mb-1 flex-wrap" onsubmit="return confirm('Status o‘zgartirilsinmi?')">
+                                                        <input name="reason" required placeholder="Sabab" class="form-control form-control-sm">
                                                         <select name="status" class="form-select form-select-sm" style="font-size: 11px; width: 90px;">
                                                             <option value="Yangi" {% if o['status'] == 'Yangi' %}selected{% endif %}>Yangi</option>
                                                             <option value="Otgruzka" {% if o['status'] == 'Otgruzka' %}selected{% endif %}>Otgruzka</option>
@@ -4122,7 +4659,6 @@ HTML_TEMPLATE = """
                                                         </select>
                                                         <button type="submit" class="btn btn-sm btn-success px-2"><i class="bi bi-check"></i></button>
                                                     </form>
-                                                    {% endif %}
                                                     <a href="/nakladnoy_print/{{ o['id'] }}" target="_blank" class="btn btn-sm btn-outline-dark py-0 w-100" style="font-size: 11px;"><i class="bi bi-printer me-1"></i>A4 nakladnoy (2 nusxa)</a><a href="/print_nakladnoy/{{ o['id'] }}" target="_blank" class="btn btn-sm btn-outline-secondary py-0 w-100 mt-1" style="font-size: 10px;">Excel nakladnoy</a>
                                                 </td>
                                             </tr>
@@ -4136,18 +4672,14 @@ HTML_TEMPLATE = """
                         </div>
                     </div>
                 </div>
-                <div class="tab-pane fade" id="tab-inventory">
+                <div class="tab-pane fade" id="tab-inventory">{% if xa_returns_panel %}<div class="card p-3 mb-3"><h5>Vozvrat va brak nazorati</h5><p>Bu oy tannarx bo‘yicha yo‘qotish: <strong>{{ '{:,.0f}'.format(xa_returns_panel.loss) }} so‘m</strong></p>{% if xa_returns_panel.message %}<div class="alert alert-info">{{ xa_returns_panel.message }}</div>{% endif %}<details><summary class="btn btn-outline-primary">Vozvrat yoki brak kiritish</summary><form method="post" action="/warehouse/returns/save" class="row g-2 mt-2"><input type="hidden" name="csrf" value="{{ xa_returns_panel.csrf }}"><input type="hidden" name="token" value="{{ xa_returns_panel.token }}"><div class="col-md-4"><label>Mahsulot</label><select name="product_id" class="form-select" required>{% for p in xa_returns_panel.products %}<option value="{{p.id}}">{{p.name}} ({{p.stock}})</option>{% endfor %}</select></div><div class="col-md-4"><label>Amal</label><select name="kind" class="form-select"><option value="return_good">Yaroqli vozvrat (+ ombor)</option><option value="return_bad">Yaroqsiz vozvrat (omborga kirmaydi)</option><option value="brak">Ombordagi brak (- ombor)</option><option value="expired">Muddati o‘tgan (- ombor)</option></select></div><div class="col-md-4"><label>Miqdor</label><input class="form-control" name="qty" type="number" min="0.000001" step="any" required></div><div class="col-md-6"><label>Do‘kon / nakladnoy</label><input class="form-control" name="source" maxlength="200"></div><div class="col-md-6"><label>Sabab</label><input class="form-control" name="reason" maxlength="500" required></div><p class="small text-muted">Faqat jismoniy qoldiq va tannarx nazorati. Qarz, kassa va partiyalar avtomatik o‘zgarmaydi.</p><button class="btn btn-success" type="submit">Saqlash</button></form></details><details class="mt-3"><summary>Oxirgi 100 ta hujjat</summary><div class="table-responsive"><table class="table table-sm"><thead><tr><th>Sana / №</th><th>Mahsulot</th><th>Amal</th><th>Miqdor</th><th>Tannarx jami</th><th>Manba / sabab</th><th>Xodim</th></tr></thead><tbody>{% for r in xa_returns_panel.rows %}<tr><td>{{r.created_at}} / VR-{{r.id}}</td><td>{{r.product_name}}</td><td>{{ {'return_good':'Yaroqli vozvrat','return_bad':'Yaroqsiz vozvrat','brak':'Brak','expired':'Muddati o‘tgan'}[r.kind] }}</td><td>{{r.qty}}</td><td>{{ '{:,.0f}'.format(r.qty*r.cost) }}</td><td>{{r.source}} / {{r.reason}}</td><td>{{r.actor}}</td></tr>{% endfor %}</tbody></table></div></details></div>{% endif %}<form action="/excel-center/stock" method="post" enctype="multipart/form-data" class="xa-inline-import d-flex flex-wrap gap-2 align-items-center mb-2"><input type="hidden" name="csrf" value="{{ xa_inline_csrf }}"><input type="hidden" name="apply" value="1"><input type="hidden" name="correction_reason" value="Excel import"><input type="file" name="file" accept=".xlsx" required class="form-control form-control-sm" style="max-width:280px"><button class="btn btn-sm btn-success">Qoldiq import</button><a class="btn btn-sm btn-outline-secondary" href="/excel-center/stock?download=template">Excel namuna</a><a class="btn btn-sm btn-outline-secondary" href="/excel-center/stock?download=export">Eksport</a><span class="xa-result small" role="status"></span></form><form action="/excel-center/prices" method="post" enctype="multipart/form-data" class="xa-inline-import d-flex flex-wrap gap-2 align-items-center mb-2"><input type="hidden" name="csrf" value="{{ xa_inline_csrf }}"><input type="hidden" name="apply" value="1"><input type="hidden" name="correction_reason" value="Excel import"><input type="file" name="file" accept=".xlsx" required class="form-control form-control-sm" style="max-width:280px"><button class="btn btn-sm btn-success">Narx import</button><a class="btn btn-sm btn-outline-secondary" href="/excel-center/prices?download=template">Excel namuna</a><a class="btn btn-sm btn-outline-secondary" href="/excel-center/prices?download=export">Eksport</a><span class="xa-result small" role="status"></span></form><form action="/excel-center/suppliers" method="post" enctype="multipart/form-data" class="xa-inline-import d-flex flex-wrap gap-2 align-items-center mb-2"><input type="hidden" name="csrf" value="{{ xa_inline_csrf }}"><input type="hidden" name="apply" value="1"><input type="hidden" name="correction_reason" value="Excel import"><input type="file" name="file" accept=".xlsx" required class="form-control form-control-sm" style="max-width:280px"><button class="btn btn-sm btn-success">Postavshik import</button><a class="btn btn-sm btn-outline-secondary" href="/excel-center/suppliers?download=template">Excel namuna</a><a class="btn btn-sm btn-outline-secondary" href="/excel-center/suppliers?download=export">Eksport</a><span class="xa-result small" role="status"></span></form>
                     <div class="card-glass p-3 mb-3"><div class="d-flex justify-content-between flex-wrap gap-2"><h6 class="fw-bold">📦 Sklad nazorati</h6><a href="/business_plus?section=warehouse">Shtrix-kod va partiyalarni boshqarish</a></div><h6 class="mt-2">Kam qolgan mahsulotlar</h6>{% for p in dashboard_low_products %}<span class="badge bg-danger me-1 mb-1">{{p.name}}: {{p.stock}} / min {{p.min_stock}}</span>{% else %}<small class="text-muted">Kam qoldiq aniqlanmadi yoki minimum belgilanmagan.</small>{% endfor %}<hr><h6>Yaqin 30 kunda muddati tugaydigan partiyalar</h6>{% for b in dashboard_batches %}<div class="small text-danger">{{b.product_name}} — {{b.expiry_date}} — {{b.qty}}</div>{% else %}<small class="text-muted">Yaqin muddatli partiya yo‘q.</small>{% endfor %}</div>
                     <div class="card-glass p-3 mb-3"><div class="d-flex justify-content-between"><h6 class="fw-bold">🏭 Ishlab chiqarish rejasi</h6><a href="/business_plus?section=production">Batafsil</a></div><div class="table-responsive"><table class="table table-sm table-custom"><thead><tr><th>Mahsulot</th><th>Kerak</th><th>Qoldiq</th><th>Yetishmaydi</th></tr></thead><tbody>{% for name,qty in dashboard_production.items() %}{% set pr=dashboard_product_map.get(name) %}<tr><td>{{name}}</td><td>{{'%.2f'|format(qty)}}</td><td>{{pr.stock if pr else 0}}</td><td class="text-danger fw-bold">{{[qty-(pr.stock if pr else 0),0]|max}}</td></tr>{% else %}<tr><td colspan="4">Faol buyurtma yo‘q.</td></tr>{% endfor %}</tbody></table></div></div>
                     <div class="row g-4 mb-4">
                         <div class="col-md-12">
                             <div class="card-glass p-3 bg-light border">
                                 <h6 class="fw-bold mb-2"><i class="bi bi-file-earmark-excel text-success me-2"></i>Exceldan Mahsulotlar Bazasini Yuklash (Import)</h6>
-                                <form action="/import_products_excel" method="POST" enctype="multipart/form-data" class="d-flex align-items-center gap-3">
-                                    <input type="file" name="excel_file" class="form-control form-control-sm" accept=".xlsx, .xls" required style="max-width: 350px;">
-                                    <button type="submit" class="btn btn-sm btn-success fw-bold text-nowrap"><i class="bi bi-upload me-1"></i>Excelni Skladga Yuklash</button>
-                                    <small class="text-muted">(Excel ustunlari: <b>name</b>, <b>category</b>, <b>stock</b>, <b>cost_price</b>, <b>optom_price</b>)</small>
-                                </form>
+                                <form action="/excel-center/catalog" method="post" enctype="multipart/form-data" class="xa-inline-import d-flex flex-wrap gap-2 align-items-center mb-2"><input type="hidden" name="csrf" value="{{ xa_inline_csrf }}"><input type="hidden" name="apply" value="1"><input type="hidden" name="correction_reason" value="Excel import"><input type="file" name="file" accept=".xlsx" required class="form-control form-control-sm" style="max-width:280px"><button class="btn btn-sm btn-success">Excelni Skladga Yuklash</button><a class="btn btn-sm btn-outline-secondary" href="/excel-center/catalog?download=template">Excel namuna</a><a class="btn btn-sm btn-outline-secondary" href="/excel-center/catalog?download=export">Eksport</a><span class="xa-result small" role="status"></span></form>
                             </div>
                         </div>
                     </div>
@@ -4169,7 +4701,7 @@ HTML_TEMPLATE = """
                                         <select name="product_select" id="p_sel" class="form-select" onchange="toggleNewProd()" required>
                                             <option value="">-- Tanlang --</option>
                                             <option value="NEW" class="fw-bold text-primary">+ Yangi mahsulot qo'shish</option>
-                                            {% for p in products %}<option value="{{ p['name'] }}">{{ p['name'] }}</option>{% endfor %}
+                                            {% for p in products if p.xa_active_flag %}<option value="{{ p['name'] }}">{{ p['name'] }}</option>{% endfor %}
                                         </select>
                                     </div>
                                     <div id="new_prod_div" class="d-none bg-light p-3 rounded mb-3 border">
@@ -4192,25 +4724,23 @@ HTML_TEMPLATE = """
                                     <input type="text" id="productSearchInput" class="form-control form-control-sm" placeholder="Mahsulot qidirish..." style="width: 200px;" onkeyup="filterProductsTable()">
                                 </div>
                                 <div class="table-responsive">
-                                    <table class="table table-custom table-hover align-middle" id="productsTable">
+                                    <script>
+document.addEventListener('submit',async function(e){const f=e.target;if(!f.matches('.xa-inline-import,#xaBulkAdjust'))return;e.preventDefault();const bulk=f.id==='xaBulkAdjust';const status=bulk?document.getElementById('xaBulkResult'):f.querySelector('.xa-result');if(bulk){const reason=prompt('Barcha korrektirovkalar uchun sabab:');if(!reason||!reason.trim())return;document.getElementById('xaBulkReason').value=reason.trim();}else if(!confirm('Excel ma’lumotlarini bazaga kiritishni tasdiqlaysizmi?'))return;const btn=f.querySelector('button');btn.disabled=true;status.textContent='Saqlanmoqda...';try{const r=await fetch(f.action,{method:'POST',body:new FormData(f),headers:{'X-XA-Inline':'1'}});const j=await r.json();status.textContent=j.message;if(r.ok){sessionStorage.setItem('xa_inline_message',j.message);location.reload();}}catch(err){status.textContent='Natijani tekshirib ko‘ring. Aloqa xatosi.';}finally{btn.disabled=false;}});
+document.addEventListener('DOMContentLoaded',()=>{const m=sessionStorage.getItem('xa_inline_message');if(m){sessionStorage.removeItem('xa_inline_message');alert(m);}});
+</script><form id="xaBulkAdjust" action="/adjust_stock_bulk" method="post" class="mb-2"><input type="hidden" name="csrf" value="{{xa_inline_csrf}}"><input type="hidden" name="correction_reason" id="xaBulkReason"><button class="btn btn-primary">Korrektirovat</button> <a class="btn btn-outline-secondary" href="/warehouse_history">Tarix</a><span id="xaBulkResult" role="status" class="ms-2"></span></form><table class="table table-custom table-hover align-middle" id="productsTable">
                                         <thead><tr><th>Mahsulot</th><th>Qoldiq</th><th>Tannarx</th><th>Optom narx</th><th>Chakana narx</th><th>Sklad +-</th></tr></thead>
                                         <tbody>
                                             {% for p in products %}
                                             <tr>
                                                 <td class="product-row" onclick='openEditProductModal({{ p["id"]|tojson }}, {{ p["name"]|tojson }}, {{ p["category"]|tojson }}, {{ p["stock"]|tojson }}, {{ p["cost_price"]|tojson }}, {{ p["optom_price"]|tojson }}, {{ p["chakana_price"]|tojson }}, {{ p["agent_percent"]|tojson }})'>
-                                                    <b>{{ p['name'] }}</b><br><small class="text-muted">{{ p['category'] }}</small>
+                                                    <b>{{ p['name'] }}</b><br><small class="text-muted">{{ p['category'] }}</small> {% if not p.xa_active_flag %}<small class="text-danger">Arxiv</small>{% endif %}<form method="post" action="/update_product/{{p.id}}/active" onclick="event.stopPropagation()"><input type="hidden" name="csrf" value="{{xa_inline_csrf}}"><button class="btn btn-sm btn-outline-danger" name="active" value="{{0 if p.xa_active_flag else 1}}">{{'Arxivlash' if p.xa_active_flag else 'Tiklash'}}</button></form>
                                                 </td>
                                                 <td><span class="badge bg-success fs-6">{{ p['stock'] }}</span></td>
                                                 <td>{{ "{:,.0f}".format(p['cost_price']) }}</td>
                                                 <td>{{ "{:,.0f}".format(p['optom_price']) }}</td>
                                                 <td>{{ "{:,.0f}".format(p['chakana_price']) }}</td>
                                                 <td>
-                                                    <form action="/adjust_stock_web" method="POST" class="d-flex gap-1 align-items-center">
-                                                        <input type="hidden" name="prod_id" value="{{ p['id'] }}">
-                                                        <input type="number" step="any" name="qty" class="form-control form-control-sm" placeholder="Miqdor" required style="width: 70px;">
-                                                        <button type="submit" name="action" value="plus" class="btn btn-sm btn-outline-success py-0 px-2 fw-bold" title="Qoldiqqa qo'shish">+</button>
-                                                        <button type="submit" name="action" value="minus" class="btn btn-sm btn-outline-danger py-0 px-2 fw-bold" title="Qoldiqdan ayirish">-</button>
-                                                    </form>
+                                                    <input form="xaBulkAdjust" type="number" step="any" name="delta_{{p.id}}" class="form-control form-control-sm" placeholder="+5 / -5" style="width:110px">
                                                 </td>
                                             </tr>
                                             {% endfor %}
@@ -4242,17 +4772,13 @@ HTML_TEMPLATE = """
                         </div>
                     </div>
                 </div>
-                <div class="tab-pane fade" id="tab-clients">
+                <div class="tab-pane fade" id="tab-clients"><a class="btn btn-success mb-3" href="/tg-shop-admin">Telegram do‘konchilar va buyurtmalar</a><form action="/excel-center/debt" method="post" enctype="multipart/form-data" class="xa-inline-import d-flex flex-wrap gap-2 align-items-center mb-2"><input type="hidden" name="csrf" value="{{ xa_inline_csrf }}"><input type="hidden" name="apply" value="1"><input type="hidden" name="correction_reason" value="Excel import"><input type="file" name="file" accept=".xlsx" required class="form-control form-control-sm" style="max-width:280px"><button class="btn btn-sm btn-success">Qarz import</button><a class="btn btn-sm btn-outline-secondary" href="/excel-center/debt?download=template">Excel namuna</a><a class="btn btn-sm btn-outline-secondary" href="/excel-center/debt?download=export">Eksport</a><span class="xa-result small" role="status"></span></form><form action="/excel-center/visits" method="post" enctype="multipart/form-data" class="xa-inline-import d-flex flex-wrap gap-2 align-items-center mb-2"><input type="hidden" name="csrf" value="{{ xa_inline_csrf }}"><input type="hidden" name="apply" value="1"><input type="hidden" name="correction_reason" value="Excel import"><input type="file" name="file" accept=".xlsx" required class="form-control form-control-sm" style="max-width:280px"><button class="btn btn-sm btn-success">Tashrif import</button><a class="btn btn-sm btn-outline-secondary" href="/excel-center/visits?download=template">Excel namuna</a><a class="btn btn-sm btn-outline-secondary" href="/excel-center/visits?download=export">Eksport</a><span class="xa-result small" role="status"></span></form>
                     <details class="card-glass p-3 mb-3"><summary class="fw-bold d-flex align-items-center justify-content-between flex-wrap gap-2" style="cursor:pointer;list-style:none"><span>🏪 Do‘konlar CRM — oborot va qarzdorlik</span><span class="btn btn-sm btn-outline-secondary">Bosib ko‘rish / yopish</span></summary><div class="d-flex justify-content-end mt-2"><a href="/business_plus?section=shops">To‘liq CRM</a></div><div class="table-responsive mt-2"><table class="table table-sm table-custom"><thead><tr><th>Do‘kon</th><th>Buyurtma</th><th>Oborot</th><th>Qarz</th><th></th></tr></thead><tbody>{% for c in dashboard_shop_crm %}<tr><td>{{c.shop.name}}</td><td>{{c.count}}</td><td>{{"{:,.0f}".format(c.turnover)}} so‘m</td><td>{{"{:,.0f}".format(c.shop.debt or 0)}} so‘m</td><td><a href="/shop_turnover/{{c.shop.id}}">Tarix</a></td></tr>{% endfor %}</tbody></table></div><h6 class="fw-bold mt-3">So‘nggi tashriflar</h6>{% for v in dashboard_shop_visits %}<div class="border-bottom py-1 small">{{v.shop_name}} · {{v.agent_name}} · {{v.visit_date}}</div>{% else %}<small class="text-muted">Tashriflar yo‘q.</small>{% endfor %}</details>
                     <div class="row g-4 mb-4">
                         <div class="col-md-12">
                             <div class="card-glass p-3 bg-light border">
                                 <h6 class="fw-bold mb-2"><i class="bi bi-file-earmark-excel text-success me-2"></i>Exceldan Do'konlar Bazasini Yuklash (Import)</h6>
-                                <form action="/import_shops_excel" method="POST" enctype="multipart/form-data" class="d-flex align-items-center gap-3">
-                                    <input type="file" name="excel_file" class="form-control form-control-sm" accept=".xlsx, .xls" required style="max-width: 350px;">
-                                    <button type="submit" class="btn btn-sm btn-success fw-bold text-nowrap"><i class="bi bi-upload me-1"></i>Excelni Yuklash</button>
-                                    <small class="text-muted">(Excel ustunlari: <b>Do'kon nomi</b>, <b>Telefon</b>, <b>Hudud</b>, <b>Orienter</b>, <b>Qarz</b>)</small>
-                                </form>
+                                <form action="/excel-center/shops" method="post" enctype="multipart/form-data" class="xa-inline-import d-flex flex-wrap gap-2 align-items-center mb-2"><input type="hidden" name="csrf" value="{{ xa_inline_csrf }}"><input type="hidden" name="apply" value="1"><input type="hidden" name="correction_reason" value="Excel import"><input type="file" name="file" accept=".xlsx" required class="form-control form-control-sm" style="max-width:280px"><button class="btn btn-sm btn-success">Excelni Yuklash</button><a class="btn btn-sm btn-outline-secondary" href="/excel-center/shops?download=template">Excel namuna</a><a class="btn btn-sm btn-outline-secondary" href="/excel-center/shops?download=export">Eksport</a><span class="xa-result small" role="status"></span></form>
                             </div>
                         </div>
                     </div>
@@ -4285,30 +4811,30 @@ HTML_TEMPLATE = """
                                 </form>
                             </div>
                         </div>
-                        <div class="col-md-8">
+                        <div class="col-12">
                             <div class="card-glass p-4">
                                 <div class="d-flex justify-content-between align-items-center mb-3">
                                     <h5 class="fw-bold mb-0"><i class="bi bi-people me-2"></i>Do'konlar Ro'yxati</h5>
                                     <input type="text" id="shopSearchInput" class="form-control form-control-sm" placeholder="Do‘kon yoki tashrif kunini qidirish..." style="width: 200px;" onkeyup="filterShopsTable()">
                                 </div>
-                                <div class="table-responsive">
+                                <style>#shopsTable{width:100%;table-layout:auto;min-width:680px} #shopsTable td,#shopsTable th{padding:6px!important;white-space:normal;overflow-wrap:anywhere} #shopsTable td:first-child,#shopsTable th:first-child{position:sticky;left:0;background:#fff;z-index:2;min-width:115px} #shopsTable tbody tr:nth-child(even) td{background:#f1f5f9} #shopsTable .xa-money{width:112px;min-width:90px} #shopsTable .badge{white-space:normal}</style>
+<form id="xaSingleShop" action="/pay_debt" method="post"><input type="hidden" name="shop_id"><input type="hidden" name="amount"><input type="hidden" name="csrf" value="{{xa_inline_csrf}}"></form><form id="xaShopBulk" action="/pay_debt_bulk" method="post" class="mb-2" onsubmit="return xaShopConfirm(event)"><input type="hidden" name="csrf" value="{{xa_inline_csrf}}"><input type="hidden" name="token" id="xaShopToken" value="{{ xa_shop_bulk_token() }}"><label>Amal: <select name="mode" id="xaShopMode" onchange="xaShopSum()"><option value="payment">Kassaga kirim</option><option value="opening">Qarz qo‘shish (kassasiz)</option><option value="set">Qarz qoldig‘ini belgilash (kassasiz)</option></select></label> <strong id="xaShopTotal">Jami: 0 so‘m</strong> <button class="btn btn-success" id="xaShopSubmit">Hammasini kirim qilish</button></form>
+<script>function xaShopSum(){var n=0,d=0,c=0,m=document.getElementById('xaShopMode').value;document.querySelectorAll('.xa-money').forEach(function(x){x.min=m==='payment'?'-1000000000000':'0';if(x.value!==''){var v=Number(x.value);if(v>0)n+=v;if(v<0)d-=v;if(v!==0||m==='set')c++;}});document.getElementById('xaShopTotal').textContent=m==='payment'?'Kirim: '+n.toLocaleString('ru-RU')+' / Eski qarz: '+d.toLocaleString('ru-RU')+' so‘m / '+c+' ta':'Jami: '+n.toLocaleString('ru-RU')+' so‘m / '+c+' ta';document.getElementById('xaShopSubmit').textContent=document.getElementById('xaShopMode').value==='payment'?'Hammasini kirim qilish':'Qarzlarni saqlash';} function xaShopConfirm(e){xaShopSum();if(!confirm(document.getElementById('xaShopMode').selectedOptions[0].text+' — '+document.getElementById('xaShopTotal').textContent+'?'))return false;document.getElementById('xaShopSubmit').disabled=true;return true;} </script>
+<div class="table-responsive">
                                     <table class="table table-custom table-hover align-middle" id="shopsTable">
-                                        <thead><tr><th>Do'kon / Tel</th><th>Hudud & Orienter</th><th>Tashrif kuni</th><th>Inventar</th><th>Qarz</th><th>Amallar</th></tr></thead>
+                                        <thead><tr><th>Do'kon / Tel</th><th>Hudud & Orienter</th><th>Tashrif kuni</th><th>Inventar</th><th>Qarz</th><th>Summa</th><th>Amallar</th></tr></thead>
                                         <tbody>
                                             {% for s in shops %}
                                             <tr class="shop-row" onclick='openEditShopModal({{ s["id"]|tojson }}, {{ s["name"]|tojson }}, {{ s["phone"]|tojson }}, {{ s["region"]|tojson }}, {{ s["landmark"]|tojson }}, {{ s["visit_days"]|tojson }}, {{ s["inventory"]|tojson }}, {{ s["territory"]|tojson }})'>
-                                                <td><b>{{ s['name'] }}</b><br><small class="text-muted">{{ s['phone'] }}</small></td>
+                                                <td><b>{{ s['name'] }}</b> {% if not s.xa_active_flag %}<small class="text-danger">Nofaol</small>{% endif %}<br><small class="text-muted">{{ s['phone'] }}</small></td>
                                                 <td><b>{{ s['region'] }}</b><br><small class="text-muted">{{ s['landmark'] }}</small></td>
                                                 <td><span class="badge bg-light text-dark border">{{ s['visit_days'] }}</span></td>
                                                 <td><small class="text-primary fw-bold">{{ s['inventory'] }}</small></td>
                                                 <td><b class="text-danger">{{ "{:,.0f}".format(s['debt']) }} so'm</b></td>
-                                                <td onclick="event.stopPropagation();" class="text-nowrap">
-                                                    <button type="button" class="btn btn-sm btn-outline-primary py-0 px-2 me-1" onclick='openEditShopModal({{ s["id"]|tojson }}, {{ s["name"]|tojson }}, {{ s["phone"]|tojson }}, {{ s["region"]|tojson }}, {{ s["landmark"]|tojson }}, {{ s["visit_days"]|tojson }}, {{ s["inventory"]|tojson }}, {{ s["territory"]|tojson }})'><i class="bi bi-pencil"></i> Tahrir</button><a class="btn btn-sm btn-outline-success py-0 px-2 me-1" href="/shop_turnover/{{ s['id'] }}" onclick="event.stopPropagation()">Oborot</a>
-                                                    <form action="/pay_debt" method="POST" class="d-inline-flex gap-1 mt-1">
-                                                        <input type="hidden" name="shop_id" value="{{ s['id'] }}">
-                                                        <input type="number" name="amount" class="form-control form-control-sm" placeholder="To‘lov (+) / qarz (-)" title="Musbat summa — to‘lov; manfiy summa — eski qarzni qo‘lda kiritish" required style="width: 145px;">
-                                                        <button type="submit" class="btn btn-sm btn-success" title="Musbat: to‘lov; manfiy: qarz kiritish">Kiritish</button>
-                                                    </form>
+                                                <td onclick="event.stopPropagation()"><input form="xaShopBulk" class="form-control form-control-sm xa-money" type="number" min="-1000000000000" max="1000000000000" step="1" name="amount_{{s['id']}}" placeholder="So‘m" oninput="xaShopSum()"><button type="button" class="btn btn-sm btn-outline-secondary" onclick="this.previousElementSibling.value={{ [s.debt,0]|max }};xaShopSum()">▾</button><button type="button" class="btn btn-sm btn-success" onclick="var f=document.getElementById('xaSingleShop');f.elements.shop_id.value='{{s.id}}';f.elements.amount.value=this.parentElement.querySelector('input').value;if(Number(f.elements.amount.value)>0 &amp;&amp; confirm('Kassaga kirim qilinsinmi?')) f.submit()">Kirim</button></td>
+<td onclick="event.stopPropagation();" class="text-nowrap">
+                                                    <button type="button" class="btn btn-sm btn-outline-primary py-0 px-2 me-1" onclick='openEditShopModal({{ s["id"]|tojson }}, {{ s["name"]|tojson }}, {{ s["phone"]|tojson }}, {{ s["region"]|tojson }}, {{ s["landmark"]|tojson }}, {{ s["visit_days"]|tojson }}, {{ s["inventory"]|tojson }}, {{ s["territory"]|tojson }})'><i class="bi bi-pencil"></i> Tahrir</button><a class="btn btn-sm btn-outline-success py-0 px-2 me-1" href="/shop_turnover/{{ s['id'] }}" onclick="event.stopPropagation()">Oborot</a><form method="post" action="/update_shop/{{s.id}}/active" class="d-inline"><input type="hidden" name="csrf" value="{{xa_inline_csrf}}"><button class="btn btn-sm btn-outline-secondary" name="active" value="{{0 if s.xa_active_flag else 1}}">{{'Nofaol qilish' if s.xa_active_flag else 'Faollashtirish'}}</button></form>
+                                                    
                                                 </td>
                                             </tr>
                                             {% endfor %}
@@ -4319,14 +4845,48 @@ HTML_TEMPLATE = """
                         </div>
                     </div>
                 </div>
-                <div class="tab-pane fade" id="tab-agents">
+                <div class="tab-pane fade" id="tab-agents">{% if xa_category_panel %}<details class="card p-3 mb-3"><summary>Agentlarga kategoriyalar biriktirish</summary>{% for a in xa_category_panel.agents %}<form method="post" action="/agent-categories" class="border rounded p-2 mb-2"><b>{{a.name}}</b><input type="hidden" name="csrf" value="{{xa_category_panel.csrf}}"><input type="hidden" name="aid" value="{{a.tg_id}}"><label class="d-block"><input type="checkbox" name="all" value="1" {% if a.all %}checked{% endif %}> Barcha kategoriyalar (belgilansa pastdagi tanlovlar hisobga olinmaydi)</label>{% for cat in xa_category_panel.cats %}<label class="d-block"><input type="checkbox" name="cats" value="{{cat}}" {% if cat in a.cats %}checked{% endif %}> {{cat}}</label>{% endfor %}<button class="btn btn-success btn-sm">Saqlash</button></form>{% endfor %}</details>{% endif %}{% if xa_registration %}<div class="card-glass p-3 mb-3"><h5>Telegram registratsiya so‘rovlari ({{xa_registration.rows|length}})</h5>{% for r,matches in xa_registration.rows %}<form method="post" action="/approve_agent_request" class="border rounded p-2 mb-2"><input type="hidden" name="csrf" value="{{xa_registration.csrf}}"><input type="hidden" name="uid" value="{{r.tg_id}}"><b>{{r.name}}</b> · {{r.phone}} · ID {{r.tg_id}}{% if matches %}<select name="agent" class="form-select">{% for a in matches %}<option value="{{a.tg_id}}">{{a.name}} — {{a.phone}}</option>{% endfor %}</select><button name="action" value="link" class="btn btn-success">Mavjud agentga biriktirish</button>{% else %}<button name="action" value="new" class="btn btn-primary">Yangi agent sifatida tasdiqlash</button>{% endif %}<button name="action" value="reject" class="btn btn-outline-danger">Rad etish</button></form>{% else %}<p>Yangi so‘rov yo‘q.</p>{% endfor %}</div>{% endif %}{% if xa_delivery_panel %}<details class="card p-3 mb-3"><summary>Ekspeditor APK hisoblari</summary>{% for u in xa_delivery_panel.rows %}<form method="post" action="/delivery/accounts" class="border p-2"><b>{{u.name}}</b><input type="hidden" name="csrf" value="{{xa_delivery_panel.csrf}}"><input type="hidden" name="uid" value="{{u.tg_id}}"><input name="login" value="{{u.login or ''}}" placeholder="Login" required><input name="password" type="password" minlength="10" placeholder="Yangi parol (ixtiyoriy)"><div>Hududlar: <label><input type="checkbox" name="areas" value="*" {% if '*' in (u.territory or '').split(',') %}checked{% endif %}> Barcha hududlar</label>{% for area in xa_delivery_panel.areas %}<label class="ms-2"><input type="checkbox" name="areas" value="{{area}}" {% if area in (u.territory or '').split(',') %}checked{% endif %}> {{area}}</label>{% endfor %}</div><button class="btn btn-success">Saqlash</button><button name="action" value="delete" formnovalidate class="btn btn-outline-danger">Bloklash</button></form>{% endfor %}<h5>Buyurtmalarni biriktirish</h5>{% for o in xa_delivery_panel.orders %}<form method="post" action="/delivery/assign" class="border p-2"><input type="hidden" name="csrf" value="{{xa_delivery_panel.csrf}}"><input type="hidden" name="oid" value="{{o.id}}">#{{o.id}} {{o.shop_name}} {{o.failure or ''}} <select name="uid" required>{% for u in xa_delivery_panel.rows %}<option value="{{u.tg_id}}" {% if u.tg_id==o.staff_id %}selected{% endif %}>{{u.name}}</option>{% endfor %}</select><button>Biriktirish</button></form>{% endfor %}</details>{% endif %}
+{% if xa_kpi_panel %}
+<details class="card-glass p-3 mb-3" open><summary class="fw-bold">🏆 Agentlar KPI va oylik reja</summary>
+<form method="get" action="/workspace#tab-agents" class="d-flex gap-2 my-3"><input class="form-control" type="month" name="kpi_month" value="{{xa_kpi_panel.month}}" required><button class="btn btn-success">Ko‘rish</button></form>
+{% if xa_kpi_panel.error %}<div class="alert alert-warning">{{xa_kpi_panel.error}}</div>{% endif %}
+{% if xa_kpi_panel.message %}<div class="alert alert-info">{{xa_kpi_panel.message}}</div>{% endif %}
+<div class="row g-3">{% for k in xa_kpi_panel.rows %}<div class="col-12 col-lg-6"><div class="border rounded-3 p-3 h-100">
+<strong>{{loop.index}}. {{k.name}}</strong><h3 class="text-success">{{k.score}}%</h3>
+{% if k.duplicate %}<div class="alert alert-warning">Bir xil ismli agentlar mavjud. Bonus hisoblanmaydi; ko‘rsatkichlar umumiy bo‘lishi mumkin.</div>{% endif %}
+{% for label in ['Yetkazilgan savdo (so‘m)','AKB — tashrif buyurilgan do‘konlar','Tashriflar'] %}{% set i=loop.index0 %}<div class="d-flex justify-content-between mt-2"><small>{{label}}</small><strong>{{k.pct[i]}}%</strong></div><div class="progress" style="height:8px"><div class="progress-bar bg-success" style="width:{{[k.pct[i],100]|min}}%"></div></div><small>{{'{:,.0f}'.format(k.actual[i])}} / {{'{:,.0f}'.format(k.targets[i])}}</small>{% endfor %}
+<p class="mt-3">Bonus: {{'{:,.0f}'.format(k.earned)}} / {{'{:,.0f}'.format(k.bonus)}} so‘m</p>
+<details><summary class="btn btn-outline-success w-100">Rejani belgilash</summary><form method="post" action="/agents/kpi/save" class="mt-2"><input type="hidden" name="csrf" value="{{xa_kpi_panel.csrf}}"><input type="hidden" name="agent_id" value="{{k.id}}"><input type="hidden" name="month" value="{{xa_kpi_panel.month}}">
+{% for field,label in [('sales_target','Savdo rejasi'),('akb_target','AKB rejasi'),('visit_target','Tashrif rejasi'),('bonus','Bonus summasi')] %}<label class="form-label">{{label}}</label><input class="form-control mb-2" type="number" min="0" step="1" required name="{{field}}" value="{{(k.targets[loop.index0] if loop.index0<3 else k.bonus)|int}}">{% endfor %}<button class="btn btn-success w-100">Saqlash</button></form></details></div></div>{% else %}<p>Agentlar mavjud emas.</p>{% endfor %}</div></details>
+{% endif %}
+<form action="/excel-center/agents" method="post" enctype="multipart/form-data" class="xa-inline-import d-flex flex-wrap gap-2 align-items-center mb-2"><input type="hidden" name="csrf" value="{{ xa_inline_csrf }}"><input type="hidden" name="apply" value="1"><input type="hidden" name="correction_reason" value="Excel import"><input type="file" name="file" accept=".xlsx" required class="form-control form-control-sm" style="max-width:280px"><button class="btn btn-sm btn-success">Agent import</button><a class="btn btn-sm btn-outline-secondary" href="/excel-center/agents?download=template">Excel namuna</a><a class="btn btn-sm btn-outline-secondary" href="/excel-center/agents?download=export">Eksport</a><span class="xa-result small" role="status"></span></form>
+                    {% if apk_panel %}
+                    <div class="card-glass p-4 mb-3">
+                      <h5 class="fw-bold">📱 APK agent hisoblari</h5>
+                      <p>Korxona kodi: <strong>{{ apk_panel.tid }}</strong></p>
+                      <a class="btn btn-outline-primary mb-3" href="/xa-sales/apk-versions" target="_blank" rel="noopener">APK versiyalari (tizim egasi)</a>
+                      {% if apk_panel.message %}<div class="alert alert-info">{{ apk_panel.message }}</div>{% endif %}
+                      <div class="table-responsive"><table class="table align-middle"><thead><tr><th>Agent</th><th>APK login</th><th>Holat</th><th>Amallar</th></tr></thead><tbody>
+                      {% for a in apk_panel.agents %}<tr><td>{{ a.name }}</td><td colspan="3">
+                        <form method="post" action="/apk/accounts" class="row g-2 align-items-center">
+                          <input type="hidden" name="csrf" value="{{ apk_panel.csrf }}"><input type="hidden" name="agent" value="{{ a.tg_id }}">
+                          <div class="col-md-3"><input class="form-control" name="login" id="apk-login-{{ a.tg_id }}" value="{{ a.login or '' }}" placeholder="Login" maxlength="100"></div>
+                          <div class="col-md-2">{% if a.login %}<span class="badge bg-success">Faol</span>{% else %}<span class="badge bg-secondary">Faol emas</span>{% endif %}</div>
+                          <div class="col-md-3"><input class="form-control" name="password" type="password" minlength="8" placeholder="Yangi parol" autocomplete="new-password"></div>
+                          <div class="col-md-4"><button class="btn btn-primary btn-sm" name="action" value="save">Saqlash / parol yangilash</button> {% if a.login %}<button class="btn btn-outline-danger btn-sm" name="action" value="block" formnovalidate onclick="return confirm('APK hisobi bloklansinmi?')">Bloklash</button>{% endif %}</div>
+                        </form></td></tr>{% else %}<tr><td colspan="4">Avval agent qo‘shing.</td></tr>{% endfor %}
+                      </tbody></table></div><small>Parol kamida 8 belgi. Bloklangan hisobni yangi login va parol bilan qayta faollashtirish mumkin. Bloklash Telegram hisobiga ta’sir qilmaydi.</small>
+                    </div>
+                    {% endif %}
+
                     <div class="card-glass p-3 mb-3"><div class="d-flex justify-content-between flex-wrap gap-2"><h6 class="fw-bold mb-0">📈 Agentlar reytingi — bugungi savdo</h6><a href="/business_plus?section=agents">Batafsil agent moduli</a></div><div class="table-responsive mt-2"><table class="table table-sm table-custom"><thead><tr><th>#</th><th>Agent</th><th>Bugungi savdo</th></tr></thead><tbody>{% for a in today_agent_rank_rows %}<tr><td>{{loop.index}}</td><td>{{a.agent}}</td><td>{{"{:,.0f}".format(a.revenue)}} so‘m</td></tr>{% else %}<tr><td colspan="3">Bugun savdo yo‘q</td></tr>{% endfor %}</tbody></table></div></div>
                     <div class="card-glass p-3 mb-3"><h6 class="fw-bold">📍 Agent tashrifini GPS orqali qayd etish</h6><form method="post" action="/business_plus/gps_visit" class="row g-2" id="agentGpsForm"><div class="col-md-5"><select name="shop_id" class="form-select" required><option value="">Do‘kon tanlang</option>{% for sh in shops %}<option value="{{sh.id}}">{{sh.name}}</option>{% endfor %}</select></div><div class="col-md-2"><input class="form-control" type="number" name="interval_days" value="7" min="1" max="60" title="Keyingi tashrif oralig‘i"></div><input type="hidden" name="latitude" id="agentGpsLat"><input type="hidden" name="longitude" id="agentGpsLon"><div class="col-md-3"><button type="button" class="btn btn-outline-primary w-100" onclick="if(navigator.geolocation){navigator.geolocation.getCurrentPosition(p=>{document.getElementById('agentGpsLat').value=p.coords.latitude;document.getElementById('agentGpsLon').value=p.coords.longitude;document.getElementById('agentGpsStatus').innerText='GPS olindi';},e=>document.getElementById('agentGpsStatus').innerText=e.message,{enableHighAccuracy:true,timeout:15000});}else{document.getElementById('agentGpsStatus').innerText='GPS qo‘llanmaydi';}">📍 GPS olish</button></div><div class="col-md-2"><button class="btn btn-success w-100">Saqlash</button></div><small id="agentGpsStatus" class="text-muted">GPS faqat tugma bosilganda olinadi.</small></form></div>
                     <div class="row g-4">
                         <div class="col-md-4">
                             <div class="card-glass p-4">
                                 <h5 class="fw-bold mb-3"><i class="bi bi-person-plus-fill me-2 text-primary"></i>Yangi Xodim Qo'shish</h5>
-                                <form action="/add_agent_web" method="POST">
+                                {% for category, message in get_flashed_messages(with_categories=true) %}<div class="alert alert-{{category}}">{{message}}</div>{% endfor %}
+                                <form action="{{url_for('add_agent_web')}}" method="POST">
                                     <div class="mb-3"><label class="form-label small fw-bold">F.I.O (Ismi):</label><input type="text" name="name" class="form-control" required></div>
                                     <div class="mb-3"><label class="form-label small fw-bold">Telefon Raqam:</label><input type="text" name="phone" class="form-control"></div>
                                     <div class="mb-3"><label class="form-label small fw-bold">Telegram ID:</label><input type="number" name="tg_id" class="form-control" placeholder="Ixtiyoriy — faqat Telegram kabineti uchun"></div>
@@ -4363,7 +4923,7 @@ HTML_TEMPLATE = """
                                                     <small class="text-muted">Yakuniy (+/-): <b>{{ "{:,.0f}".format(a['final_salary']) }} so'm</b></small>
                                                 </td>
                                                 <td>
-                                                    <button type="button" class="btn btn-sm btn-outline-primary py-0 px-2 me-1" onclick='openEditAgentModal({{ a["tg_id"]|tojson }}, {{ a["name"]|tojson }}, {{ a["phone"]|tojson }}, {{ a["role"]|tojson }}, {{ a["territory"]|tojson }}, {{ a["salary_percent"]|tojson }})'><i class="bi bi-pencil"></i> Tahrir</button>
+                                                    <button type="button" class="btn btn-sm btn-outline-primary py-0 px-2 me-1" onclick='openEditAgentModal({{ a["tg_id"]|string|tojson }}, {{ a["name"]|tojson }}, {{ a["phone"]|tojson }}, {{ a["role"]|tojson }}, {{ a["territory"]|tojson }}, {{ a["salary_percent"]|tojson }}, {{ a["can_add_shop"]|default(0)|int }})'><i class="bi bi-pencil"></i> Tahrir</button>
                                                     <form action="/delete_agent/{{ a['tg_id'] }}" method="POST" class="d-inline" onsubmit="return confirm('O\'chirmoqchimisiz?');">
                                                         <button type="submit" class="btn btn-sm btn-outline-danger py-0 px-2"><i class="bi bi-trash"></i></button>
                                                     </form>
@@ -4456,7 +5016,15 @@ HTML_TEMPLATE = """
                     </div>
                     <div class="card-glass p-4">
                         <h5 class="fw-bold mb-3"><i class="bi bi-clock-history me-2 text-primary"></i>Kassa Tarixi (Kirim / Chiqim / Avanslar)</h5><div class="row g-2 mb-3"><div class="col-md-4"><div class="p-3 bg-success bg-opacity-10 rounded"><small>Jami kirim</small><h5 class="text-success mb-0">{{ "{:,.0f}".format(total_income) }} so‘m</h5></div></div><div class="col-md-4"><div class="p-3 bg-danger bg-opacity-10 rounded"><small>Jami chiqim</small><h5 class="text-danger mb-0">{{ "{:,.0f}".format(total_expense) }} so‘m</h5></div></div><div class="col-md-4"><div class="p-3 bg-warning bg-opacity-10 rounded"><small>Jami avans</small><h5 class="text-warning mb-0">{{ "{:,.0f}".format(adv_sum) }} so‘m</h5></div></div></div>
-                        <div class="row">
+                        <div class="border rounded p-3 mb-3" id="v6CashTools">
+<div class="d-flex flex-wrap gap-2"><input id="v6CashSearch" class="form-control w-auto" placeholder="Benzin, izoh..." oninput="v6CashFilter()"><input id="v6CashFrom" type="date" onchange="v6CashFilter()"><input id="v6CashTo" type="date" onchange="v6CashFilter()"><select id="v6CashKind" onchange="v6CashFilter()"><option value="">Hammasi</option><option value="in">Kirim</option><option value="out">Chiqim</option><option value="advance">Avans</option></select><button type="button" class="btn btn-outline-primary" onclick="v6CashSelect(true)">Ko‘ringanlarni belgilash</button><button type="button" class="btn btn-outline-secondary" onclick="v6CashSelect(false)">Tozalash</button><button type="button" class="btn btn-primary" onclick="v6CashTotal()">∑ ITOGO</button></div><div id="v6CashResult" class="fw-bold mt-2" aria-live="polite"></div></div>
+<script>
+function v6CashBoxes(){return [...document.querySelectorAll('.v6-cash')];}
+function v6CashFilter(){const q=document.getElementById('v6CashSearch').value.toLowerCase(),f=document.getElementById('v6CashFrom').value,t=document.getElementById('v6CashTo').value,k=document.getElementById('v6CashKind').value;v6CashBoxes().forEach(c=>{let d=c.dataset.date.slice(0,10),r=c.closest('tr');let ok=(!q||c.dataset.label.toLowerCase().includes(q))&&(!f||d>=f)&&(!t||d<=t)&&(!k||c.dataset.kind===k);r.hidden=!ok;if(!ok)c.checked=false;});v6CashTotal();}
+function v6CashSelect(v){v6CashBoxes().forEach(c=>{c.checked=v&&!c.closest('tr').hidden;});v6CashTotal();}
+function v6CashTotal(){let a=0,b=0,c=0,n=0;v6CashBoxes().filter(x=>x.checked).forEach(x=>{n++;let v=Number(x.dataset.amount)||0;if(x.dataset.kind==='in')a+=v;else if(x.dataset.kind==='out')b+=v;else c+=v;});let fmt=x=>x.toLocaleString('ru-RU')+' so‘m';document.getElementById('v6CashResult').textContent=`${n} ta | Kirim: ${fmt(a)} | Chiqim: ${fmt(b)} | Avans: ${fmt(c)} | Farq (avans bilan): ${fmt(a-b-c)}`;}
+</script>
+<div class="row">
                             <div class="col-md-6">
                                 <h6 class="fw-bold text-success">📥 Kirimlar Tarixi:</h6>
                                 <div class="table-responsive" style="max-height: 250px;">
@@ -4464,7 +5032,7 @@ HTML_TEMPLATE = """
                                         <thead><tr><th>Sana</th><th>Manba</th><th>Summa</th></tr></thead>
                                         <tbody>
                                             {% for i in incomes_list %}
-                                            <tr><td><small>{{ i['date'] }}</small></td><td><form action="/edit_income/{{ i['id'] }}" method="POST" class="d-flex gap-1"><input name="source" value="{{ i['source'] }}" class="form-control form-control-sm" style="min-width:100px"><input name="amount" type="number" step="any" value="{{ i['amount'] }}" class="form-control form-control-sm" style="width:110px"><button class="btn btn-sm btn-outline-primary">Saqlash</button></form><form action="/delete_income/{{ i['id'] }}" method="POST" onsubmit="return confirm('Kirim yozuvi o‘chirilsinmi?')"><button class="btn btn-sm btn-outline-danger mt-1">O‘chirish</button></form></td><td class="text-success fw-bold">{{ "{:,.0f}".format(i['amount']) }}</td></tr>
+                                            <tr><td><input type="checkbox" class="v6-cash" aria-label="Belgilash" onchange="v6CashTotal()" data-kind="in" data-amount="{{ i['amount'] }}" data-date="{{ i['date'] }}" data-label="{{ i['source'] }}"> <small>{{ i['date'] }}</small></td><td><form action="/edit_income/{{ i['id'] }}" method="POST" class="d-flex gap-1"><input name="source" value="{{ i['source'] }}" class="form-control form-control-sm" style="min-width:100px"><input name="amount" type="number" step="any" value="{{ i['amount'] }}" class="form-control form-control-sm" style="width:110px"><button class="btn btn-sm btn-outline-primary">Saqlash</button></form><form action="/delete_income/{{ i['id'] }}" method="POST" onsubmit="return confirm('Kirim yozuvi o‘chirilsinmi?')"><button class="btn btn-sm btn-outline-danger mt-1">O‘chirish</button></form></td><td class="text-success fw-bold">{{ "{:,.0f}".format(i['amount']) }}</td></tr>
                                             {% endfor %}
                                         </tbody>
                                     </table>
@@ -4477,10 +5045,10 @@ HTML_TEMPLATE = """
                                         <thead><tr><th>Sana</th><th>Sabab / Xodim</th><th>Summa</th></tr></thead>
                                         <tbody>
                                             {% for e in expenses_list %}
-                                            <tr><td><small>{{ e['date'] }}</small></td><td><form action="/edit_expense/{{ e['id'] }}" method="POST" class="d-flex gap-1"><input name="reason" value="{{ e['reason'] }}" class="form-control form-control-sm" style="min-width:100px"><input name="amount" type="number" step="any" value="{{ e['amount'] }}" class="form-control form-control-sm" style="width:110px"><button class="btn btn-sm btn-outline-primary">Saqlash</button></form><form action="/delete_expense/{{ e['id'] }}" method="POST" onsubmit="return confirm('Chiqim yozuvi o‘chirilsinmi?')"><button class="btn btn-sm btn-outline-danger mt-1">O‘chirish</button></form></td><td class="text-danger fw-bold">{{ "{:,.0f}".format(e['amount']) }}</td></tr>
+                                            <tr><td><input type="checkbox" class="v6-cash" aria-label="Belgilash" onchange="v6CashTotal()" data-kind="out" data-amount="{{ e['amount'] }}" data-date="{{ e['date'] }}" data-label="{{ e['reason'] }}"> <small>{{ e['date'] }}</small></td><td><form action="/edit_expense/{{ e['id'] }}" method="POST" class="d-flex gap-1"><input name="reason" value="{{ e['reason'] }}" class="form-control form-control-sm" style="min-width:100px"><input name="amount" type="number" step="any" value="{{ e['amount'] }}" class="form-control form-control-sm" style="width:110px"><button class="btn btn-sm btn-outline-primary">Saqlash</button></form><form action="/delete_expense/{{ e['id'] }}" method="POST" onsubmit="return confirm('Chiqim yozuvi o‘chirilsinmi?')"><button class="btn btn-sm btn-outline-danger mt-1">O‘chirish</button></form></td><td class="text-danger fw-bold">{{ "{:,.0f}".format(e['amount']) }}</td></tr>
                                             {% endfor %}
                                             {% for a in advances_list %}
-                                            <tr><td><small>{{ a['date'] }}</small></td><td>[Avans] {{ a['worker_name'] }} — {{ a['reason'] or 'Sabab ko‘rsatilmagan' }}</td><td class="text-warning fw-bold">{{ "{:,.0f}".format(a['amount']) }}</td></tr>
+                                            <tr><td><input type="checkbox" class="v6-cash" aria-label="Belgilash" onchange="v6CashTotal()" data-kind="advance" data-amount="{{ a['amount'] }}" data-date="{{ a['date'] }}" data-label="{{ a['worker_name'] }}"> <small>{{ a['date'] }}</small></td><td>[Avans] {{ a['worker_name'] }} — {{ a['reason'] or 'Sabab ko‘rsatilmagan' }}</td><td class="text-warning fw-bold">{{ "{:,.0f}".format(a['amount']) }}</td></tr>
                                             {% endfor %}
                                         </tbody>
                                     </table>
@@ -4489,7 +5057,8 @@ HTML_TEMPLATE = """
                         </div>
                     </div>
                 </div>
-                <div class="tab-pane fade" id="tab-catalog">
+                <div class="tab-pane fade" id="tab-catalog">{% if xa_product_links %}<details class="card p-3 mb-3"><summary>Mahsulotning ochiq havolalari (QR uchun)</summary>{% for p in xa_product_links %}<p>{{p.name}}: <a href="{{p.url}}">{{p.url}}</a></p>{% endfor %}</details>{% endif %}{% if xa_promo %}<div class="card p-3 mb-3"><details><summary class="fw-bold">Aksiyalar va chegirmalar</summary><p class="small text-muted">Web orqali yangi buyurtmalarga avtomatik chegirma. Bir mahsulot uchun bitta aksiya.</p><p>{{xa_promo.message}}</p>{% for p in xa_promo.rows %}<form method="post" action="/catalog/promo/save" class="border rounded p-2 mb-2"><strong>{{p.name}}</strong><input type="hidden" name="csrf" value="{{xa_promo.csrf}}"><input type="hidden" name="pid" value="{{p.id}}"><div class="row g-2"><div class="col-6 col-md-3"><label>Minimal miqdor</label><input class="form-control" type="number" name="qty" min="0.001" step="any" value="{{p.min_qty or 1}}" required></div><div class="col-6 col-md-3"><label>Chegirma %</label><input class="form-control" type="number" name="pct" min="0.01" max="100" step="any" value="{{p.percent or 5}}" required></div><div class="col-6 col-md-3"><label>Boshlanish</label><input class="form-control" type="date" name="start" value="{{p.start_day or ''}}" required></div><div class="col-6 col-md-3"><label>Tugash</label><input class="form-control" type="date" name="end" value="{{p.end_day or ''}}" required></div></div><button class="btn btn-success btn-sm mt-2">Saqlash</button>{% if p.percent %}<button name="action" value="delete" formnovalidate class="btn btn-outline-danger btn-sm mt-2">Bekor qilish</button>{% endif %}</form>{% endfor %}</details></div>{% endif %}
+<form action="/excel-center/catalog_cards" method="post" enctype="multipart/form-data" class="xa-inline-import d-flex flex-wrap gap-2 align-items-center mb-2"><input type="hidden" name="csrf" value="{{ xa_inline_csrf }}"><input type="hidden" name="apply" value="1"><input type="hidden" name="correction_reason" value="Excel import"><input type="file" name="file" accept=".xlsx" required class="form-control form-control-sm" style="max-width:280px"><button class="btn btn-sm btn-success">Mahsulot import</button><a class="btn btn-sm btn-outline-secondary" href="/excel-center/catalog_cards?download=template">Excel namuna</a><a class="btn btn-sm btn-outline-secondary" href="/excel-center/catalog_cards?download=export">Eksport</a><span class="xa-result small" role="status"></span></form>
                     <div class="card-glass p-4 mb-4">
                         <h5 class="fw-bold mb-3">🖼 Agentlar uchun mahsulotlar katalogi</h5>
                         <p class="text-muted small">Bu yerga mahsulot rasmi, do‘konga ko‘rsatish uchun narxi va izohini joylashtiring. Faol katalog agent web kabineti va Telegram botida ko‘rinadi.</p>
@@ -4638,7 +5207,8 @@ HTML_TEMPLATE = """
                 </div>
                 <div class="modal-body">
                     <div class="mb-3"><label class="form-label small fw-bold">F.I.O (Ismi):</label><input type="text" name="name" id="edit_agent_name" class="form-control" required></div>
-                    <div class="mb-3"><label class="form-label small fw-bold">Telefon Raqam:</label><input type="text" name="phone" id="edit_agent_phone" class="form-control"></div>
+                    <div class="mb-3"><label class="form-label small fw-bold">Telefon Raqam:</label><input type="text" name="phone" id="edit_agent_phone" class="form-control"></div><div class="mb-3"><label class="form-label">Telegram ID (ixtiyoriy)</label><input name="telegram_id" id="edit_agent_tg" inputmode="numeric" pattern="[0-9]*" class="form-control"><small>Bo‘sh qoldirilsa bot ulanmaydi.</small></div>
+<div class="form-check mb-3"><input class="form-check-input" type="checkbox" name="can_add_shop" id="edit_can_add_shop" value="1"><label for="edit_can_add_shop">Yangi do‘kon qo‘shish huquqi</label></div><div class="mb-3"><label>APK hisobi</label><select name="apk_action" id="edit_apk_action" class="form-select"><option value="keep">O‘zgarishsiz qoldirish</option><option value="save">Ulash / yangilash</option><option value="block">Bloklash</option></select><input name="apk_login" id="edit_apk_login" class="form-control mt-2" placeholder="APK login"><input name="apk_password" id="edit_apk_password" type="password" autocomplete="new-password" class="form-control mt-2" placeholder="Yangi parol (kamida 8 belgi)"><small>Eski login va parolni saqlash uchun parolni bo‘sh qoldiring.</small></div>
                     <div class="mb-3"><label class="form-label small fw-bold">Territoriya (Hudud):</label><input type="text" name="territory" id="edit_agent_territory" class="form-control"></div>
                     <div class="mb-3"><label class="form-label small fw-bold">Bazaviy Oylik Foizi (%):</label><input type="number" step="any" name="salary_percent" id="edit_agent_salary_percent" class="form-control"></div>
                     <div class="mb-3">
@@ -4712,7 +5282,7 @@ HTML_TEMPLATE = """
       const active=document.querySelector('.tab-pane.active');
       if(active && active.id) view=active.id.replace(/^tab-/,'');
       else if(window.location.hash) view=window.location.hash.replace(/^#tab-/,'');
-      else { const saved=sessionStorage.getItem('xoji_active_tab'); if(saved)view=saved.replace(/^#tab-/,''); }
+      else { const saved=sessionStorage.getItem(('xoji_active_tab_'+{{ session.get('tenant_id','')|tojson }})); if(saved)view=saved.replace(/^#tab-/,''); }
     }
     const start=document.querySelector('input[name="start_date"]')?.value||params.get('start_date')||'';
     const end=document.querySelector('input[name="end_date"]')?.value||params.get('end_date')||'';
@@ -4831,8 +5401,14 @@ function addEditModalRow(selectedProd = '', qtyVal = '1') {
         document.getElementById('edit_prod_percent').value = percent;
         new bootstrap.Modal(document.getElementById('editProductModal')).show();
     }
-    function openEditAgentModal(tgId, name, phone, role, territory, salaryPercent) {
+    function openEditAgentModal(tgId, name, phone, role, territory, salaryPercent, canAddShop) {
+        document.getElementById("edit_can_add_shop").checked = Number(canAddShop) === 1;
         document.getElementById('editAgentForm').action = '/update_agent/' + tgId;
+        document.getElementById('edit_agent_tg').value = tgId.length >= 19 ? '' : tgId;
+        const account = document.getElementById('apk-login-' + tgId);
+        document.getElementById('edit_apk_login').value = account ? account.value : '';
+        document.getElementById('edit_apk_password').value = '';
+        document.getElementById('edit_apk_action').value = 'keep';
         document.getElementById('edit_agent_name').value = name;
         document.getElementById('edit_agent_phone').value = phone;
         document.getElementById('edit_agent_role').value = role;
@@ -4868,6 +5444,7 @@ function addEditModalRow(selectedProd = '', qtyVal = '1') {
         const paymentInput = document.getElementById('paymentSelectedIds');
         if (printInput) printInput.value = csv;
         if (paymentInput) paymentInput.value = csv;
+        document.getElementById("v6StatusIds").value=csv;
     }
     function toggleSelectAllOrders(master) {
         document.querySelectorAll('.order-checkbox').forEach(x => {
@@ -4911,14 +5488,14 @@ function addEditModalRow(selectedProd = '', qtyVal = '1') {
     document.addEventListener('DOMContentLoaded', function() {
         const tabs = document.querySelectorAll('#v-pills-tab [data-bs-toggle="pill"]');
         const savedTab = window.location.hash && document.querySelector('#v-pills-tab [data-bs-target="' + window.location.hash + '"]')
-            ? window.location.hash : (sessionStorage.getItem('xoji_active_tab') || '#tab-dashboard');
+            ? window.location.hash : (sessionStorage.getItem(('xoji_active_tab_'+{{ session.get('tenant_id','')|tojson }})) || '#tab-dashboard');
         if (savedTab) {
             const trigger = document.querySelector('#v-pills-tab [data-bs-target="' + savedTab + '"]');
             if (trigger) bootstrap.Tab.getOrCreateInstance(trigger).show();
         }
         tabs.forEach(t => t.addEventListener('shown.bs.tab', e => {
             const tab = e.target.getAttribute('data-bs-target');
-            sessionStorage.setItem('xoji_active_tab', tab);
+            sessionStorage.setItem(('xoji_active_tab_'+{{ session.get('tenant_id','')|tojson }}), tab);
             history.replaceState(null, '', tab);
         }));
         document.querySelectorAll('form[method="POST"]').forEach(form => {
@@ -4928,7 +5505,7 @@ function addEditModalRow(selectedProd = '', qtyVal = '1') {
                 let hidden = form.querySelector('input[name="_return_tab"]');
                 if (!hidden) { hidden = document.createElement('input'); hidden.type='hidden'; hidden.name='_return_tab'; form.appendChild(hidden); }
                 hidden.value = active.getAttribute('data-bs-target') || '#tab-dashboard';
-                sessionStorage.setItem('xoji_active_tab', hidden.value);
+                sessionStorage.setItem(('xoji_active_tab_'+{{ session.get('tenant_id','')|tojson }}), hidden.value);
             });
         });
         document.querySelectorAll('input[name="start_date"], input[name="end_date"]').forEach(el => {
@@ -4954,11 +5531,27 @@ function addEditModalRow(selectedProd = '', qtyVal = '1') {
 </html>
 """
 
+
+@app.after_request
+def xa_sales_modern_pages(response):
+    if request.endpoint not in {'login','xa_sales_login','xa_sales_dashboard','xa_sales_payment_settings','xa_sales_payments','tenant_subscription'} or response.status_code != 200 or response.mimetype != 'text/html' or response.is_streamed:
+        return response
+    content = response.get_data(as_text=True)
+    if '<html' in content.lower():
+        return response
+    content = content.replace('<meta charset="utf-8">','')
+    css = """<style>
+    *{box-sizing:border-box}body{margin:0;background:#eef2f7;color:#17243a;font:15px system-ui,Arial,sans-serif}header{background:#10233e;color:white;padding:22px 6%;font-size:23px;font-weight:800;letter-spacing:1px}header span{color:#e8bd68}article{max-width:1200px;margin:32px auto;padding:30px;background:white;border-radius:20px;box-shadow:0 12px 40px #10233e15;overflow:auto}body.login article{max-width:440px;margin:8vh auto}h1,h2,h3{color:#10233e;line-height:1.3}a{color:#215da9;text-decoration:none;font-weight:600}input:not([type=hidden]),textarea,select{padding:12px;border:1px solid #cbd5e1;border-radius:9px;margin:6px 8px 10px 0;max-width:100%;font:inherit}body.login input,body.login button{width:100%}button{background:#173b66;color:white;border:0;border-radius:9px;padding:12px 18px;font:inherit;font-weight:600;cursor:pointer;margin:4px 0}button:hover{background:#215da9}table{width:100%;border-collapse:collapse;border:0}td,th{border:0;border-bottom:1px solid #e2e8f0;padding:14px;text-align:left}th{background:#edf2f8}tr:hover td{background:#f8fafc}main{max-width:100%!important;margin:0!important;border-radius:12px}footer{text-align:center;color:#64748b;padding:20px}@media(max-width:700px){article{margin:16px;padding:18px}body.login article{margin:30px 16px}table{min-width:650px}}
+    </style>"""
+    mode = 'login' if request.endpoint in {'login','xa_sales_login'} else 'dashboard'
+    response.set_data('<!doctype html><html lang="uz"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Xoji Aka — Biznes boshqaruv platformasi</title>'+css+'</head><body class="'+mode+'"><header><span>XA</span> XOJI AKA</header><article>'+content+'</article><footer>Xoji Aka · Biznes boshqaruv platformasi</footer></body></html>')
+    return response
+
 @app.after_request
 def audit_web_post(response):
     # Muhim web amallari uchun umumiy iz: endpoint, natija va parolsiz forma maydonlari.
     try:
-        if request.method == 'POST' and request.endpoint not in ('login', 'telegram_webhook') and response.status_code < 500:
+        if request.method == 'POST' and session.get('logged_in') and session.get('tenant_id') == XOJI_TENANT and request.endpoint not in ('login','xa_registration','xa_company','xa_sales_login','tenant_telegram_settings') and 200 <= response.status_code < 400:
             fields = {}
             for key in request.form.keys():
                 if any(secret in key.lower() for secret in ('password', 'token', 'secret', 'sig')):
@@ -4970,13 +5563,14 @@ def audit_web_post(response):
                 (current_actor(), 'Web POST amali', request.endpoint or request.path, '', str(fields)[:1000] + f'; HTTP={response.status_code}', datetime.now().strftime('%Y-%m-%d %H:%M:%S')))
             conn.commit()
             conn.close()
+            # Cloud backups run on the protected scheduled endpoint, not every POST.
     except Exception:
         app.logger.exception('Web amalini audit jurnaliga yozib bo‘lmadi')
     try:
         return_tab = request.form.get('_return_tab', '')
         if response.status_code in (301, 302, 303, 307, 308) and return_tab.startswith('#tab-'):
             location = response.headers.get('Location', '')
-            if (location == '/' or location.startswith('/?')) and '#' not in location:
+            if (location in ('/','/workspace') or location.startswith(('/?','/workspace?'))) and '#' not in location:
                 response.headers['Location'] = location + return_tab
     except Exception:
         pass
@@ -4985,24 +5579,162 @@ def audit_web_post(response):
 
 @app.before_request
 def restrict_access():
-    # Telegram Mini App sahifalari adminning brauzer sessiyasiga bog'liq emas:
-    # har bir route ichida tg_id + 15 daqiqalik HMAC imzosi alohida tekshiriladi.
-    allowed_routes = {
-        'login', 'static', 'agent_webapp', 'staff_webapp',
-        'agent_catalog_webapp', 'public_catalog', 'catalog_image', 'healthz', 'telegram_webhook', 'scheduled_tasks'
-    }
-    mini_app_path = request.path.startswith((
-        '/agent_app/', '/staff_app/', '/agent_catalog/'
-    ))
-    if request.endpoint in allowed_routes or mini_app_path:
-        return None
-    # Oddiy web boshqaruv paneli (/) ataylab admin login bilan himoyalangan.
-    if not session.get('logged_in'):
-        return redirect(url_for('login'))
+    if request.endpoint in ('xoji_telegram_webhook','xoji_scheduled_tasks'): return None
+    if request.endpoint in ('xa_shop_catalog','xa_market_login','xa_market_home','xa_delivery_login','xa_delivery_data','xa_delivery_done','xa_delivery_version','xa_product_public'): return None
+    allowed_routes={'xa_demo','xa_backup_now','xa_delivery_versions','apk_version','xa_apk_versions','apk_add_shop','apk_visit','apk_login','apk_data','apk_order','xa_v8_system','login','logout','tenant_subscription','xa_sales_login','xa_sales_logout','xa_sales_dashboard','xa_sales_enter_tenant','xa_sales_payment_settings','xa_sales_create_invoice','xa_sales_payments','xa_sales_confirm_payment','xa_sales_payment_receipt','static','agent_webapp','staff_webapp','agent_catalog_webapp','public_catalog','catalog_image','healthz'}
+    mini=request.path.startswith(('/agent_app/','/staff_app/','/agent_catalog/'))
+    if request.endpoint in allowed_routes or mini or request.endpoint in ('xa_public_home','xa_company','xa_registration','xa_manage','xa_content'): return None
+    if request.environ.get('xa.tenant') and session.get('tenant_id') != request.environ['xa.tenant']:
+        return redirect(request.environ.get('xa.cookie_path','/'))
+    if session.get('xa_owner') and session.get('tenant_id'): return None
+    if not session.get('logged_in'): return redirect(url_for('login'))
+    tid=session.get('tenant_id')
+    if tid:
+      try:
+        pc=get_platform_connection()
+        t=pc.execute('SELECT status,subscription_expires_at FROM tenants WHERE id=?',(tid,)).fetchone()
+        if not t:
+          pc.close(); session.clear(); return redirect(url_for('login'))
+        pc.close()
+      except Exception:
+        app.logger.exception('Tenant obunasini tekshirishda xato')
+        return 'Obuna holatini tekshirib bo‘lmadi.',503
     return None
 
-@app.route('/', methods=['GET'], endpoint='index')
+def _xa_settings_telegram_call(token, method, data):
+    # Alohida HTTP sessiyasi: netrc va muhit proksilarini avtomatik o'qimaydi.
+    import requests
+    if not re.fullmatch(r'[0-9]+:[A-Za-z0-9_-]+', token):
+        raise ValueError('Token formati noto‘g‘ri')
+    with requests.Session() as client:
+        client.trust_env = True
+        response = client.post('https://api.telegram.org/bot' + token + '/' + method, data=data, timeout=(4, 8), allow_redirects=False)
+        payload = response.json()
+        if not response.ok or not payload.get('ok'):
+            raise ValueError('Telegram so‘rovi bajarilmadi')
+        return payload['result']
+
+@app.route('/telegram-bot', methods=['GET', 'POST'])
+def tenant_telegram_settings():
+    tenant_id = session.get('tenant_id')
+    if not tenant_id or not session.get('logged_in'):
+        return redirect(url_for('login'))
+    pc = get_platform_connection()
+    tenant = pc.execute('SELECT name FROM tenants WHERE id=?', (tenant_id,)).fetchone()
+    if not tenant:
+        pc.close(); return 'Kompaniya topilmadi.', 404
+    saved = pc.execute('SELECT * FROM tenant_telegram WHERE tenant_id=?', (tenant_id,)).fetchone()
+    if request.method == 'POST':
+        action = (request.form.get('action') or 'connect').strip()
+        if action == 'disconnect':
+            if saved and saved['bot_token_enc']:
+                try: _xa_settings_telegram_call(_decrypt_bot_token(saved['bot_token_enc']),'deleteWebhook',{})
+                except Exception: pc.close(); return 'Telegram webhook uzilmadi; qayta urinib ko‘ring',503
+            pc.execute("UPDATE tenant_telegram SET enabled=0, bot_token_enc='', bot_username='', updated_at=? WHERE tenant_id=?", (datetime.now().strftime('%Y-%m-%d %H:%M:%S'), tenant_id))
+            pc.commit(); pc.close(); stop_tenant_bot(tenant_id)
+            return redirect(url_for('tenant_telegram_settings'))
+        token = (request.form.get('bot_token') or '').strip()
+        if action in ('check', 'test_catalog', 'test_orders'):
+            pc.close()
+            if not saved or not saved['enabled'] or not saved['bot_token_enc']:
+                return 'Avval botni ulang.', 400
+            try:
+                result = _xa_settings_telegram_call(_decrypt_bot_token(saved['bot_token_enc']), 'getMe' if action == 'check' else 'sendMessage', {} if action == 'check' else {'chat_id': saved['catalog_group_id' if action == 'test_catalog' else 'sex_group_id'], 'text': 'Xoji Aka — sinov xabari'})
+                return redirect(url_for('tenant_telegram_settings', notice='Telegram sinovi muvaffaqiyatli.'))
+            except Exception:
+                return redirect(url_for('tenant_telegram_settings', notice='Telegram sinovi bajarilmadi. Bot huquqlari, ID va aloqani tekshiring.'))
+        try:
+            admin_tg_id = int(request.form.get('admin_tg_id') or 0)
+            sex_group_id = int(request.form.get('sex_group_id') or 0)
+            catalog_group_id = int(request.form.get('catalog_group_id') or 0)
+        except ValueError:
+            pc.close(); return 'Telegram ID maydonlariga faqat raqam kiriting.', 400
+        if action == 'save':
+            if not saved or not saved['enabled'] or not saved['bot_token_enc']:
+                pc.close(); return 'Avval botni ulang.', 400
+            if admin_tg_id <= 0:
+                pc.close(); return 'Administrator ID sini kiriting.', 400
+            pc.execute('UPDATE tenant_telegram SET admin_tg_id=?,sex_group_id=?,catalog_group_id=?,updated_at=? WHERE tenant_id=?', (admin_tg_id, sex_group_id, catalog_group_id, datetime.now().strftime('%Y-%m-%d %H:%M:%S'), tenant_id))
+            pc.commit(); pc.close()
+            return redirect(url_for('tenant_telegram_settings', notice='Sozlamalar saqlandi.'))
+        if not token or not re.fullmatch(r'[0-9]+:[A-Za-z0-9_-]+', token) or len(token) < 30:
+            pc.close(); return 'BotFather bergan to‘liq bot tokenini kiriting.', 400
+        if admin_tg_id <= 0:
+            pc.close(); return 'Bot administratori uchun shaxsiy Telegram ID kiriting.', 400
+        try:
+            # Tokenni saqlashdan oldin Telegram serverida tekshiramiz.
+            me = _xa_settings_telegram_call(token, 'getMe', {})
+            encrypted = _encrypt_bot_token(token)
+            existing_bots = pc.execute('SELECT tenant_id,bot_token_enc FROM tenant_telegram WHERE enabled=1').fetchall()
+            for existing in existing_bots:
+                if existing['tenant_id'] != tenant_id and existing['bot_token_enc']:
+                    try:
+                        if hmac.compare_digest(_decrypt_bot_token(existing['bot_token_enc']), token):
+                            pc.close(); return 'Bu Telegram bot boshqa kompaniyaga ulangan. Har bir kompaniya alohida bot ishlatishi kerak.', 409
+                    except Exception:
+                        continue
+            start_tenant_bot(tenant_id, token)
+            now = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+            pc.execute('''INSERT INTO tenant_telegram(tenant_id,bot_token_enc,bot_username,admin_tg_id,sex_group_id,catalog_group_id,enabled,updated_at)
+              VALUES(?,?,?,?,?,?,1,?) ON CONFLICT(tenant_id) DO UPDATE SET bot_token_enc=excluded.bot_token_enc,bot_username=excluded.bot_username,
+              admin_tg_id=excluded.admin_tg_id,sex_group_id=excluded.sex_group_id,catalog_group_id=excluded.catalog_group_id,enabled=1,updated_at=excluded.updated_at''',
+              (tenant_id, encrypted, me.get('username') or '', admin_tg_id, sex_group_id, catalog_group_id, now))
+            pc.commit(); pc.close()
+            return redirect(url_for('tenant_telegram_settings'))
+        except Exception as exc:
+            pc.close()
+            app.logger.warning('Telegram bot ulash xatosi (%s): %s', tenant_id, type(exc).__name__)
+            return redirect(url_for('tenant_telegram_settings', notice='Bot ulanmagan. Token, server aloqasi va shifrlash sozlamalarini tekshiring.'))
+    row = pc.execute('SELECT bot_username,admin_tg_id,sex_group_id,catalog_group_id,enabled,updated_at FROM tenant_telegram WHERE tenant_id=?', (tenant_id,)).fetchone()
+    pc.close()
+    connected = bool(row and row['enabled'])
+    html = '''<!doctype html><html lang="uz"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Xoji Aka — Telegram bot</title>
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet"><body style="background:#f3f6fb"><main class="container" style="max-width:760px;padding:24px 12px">
+    <a href="/workspace#tab-dashboard" class="btn btn-outline-secondary mb-3">← Bosh panel</a><div class="card border-0 shadow-sm p-4"><h3>🤖 Telegram bot ulash</h3><p class="text-muted">Kompaniya: <b>'''+escape(tenant['name'])+'''</b></p>
+    <div class="alert '''+('alert-success' if connected else 'alert-warning')+'''">'''+(('Ulangan: @'+escape(row['bot_username'] or 'bot')+' — bot ishlashi yoqilgan.' if connected else 'Hozircha Telegram bot ulanmagan.') )+'''</div>
+    <div class="text-primary mb-2">'''+escape(request.args.get('notice','')[:250])+'''</div><ol><li>Telegram’da <b>@BotFather</b> orqali yangi bot yarating.</li><li>Bot tokenini oling va quyidagi maydonga kiriting.</li><li>Botga admin bo‘ladigan shaxsiy Telegram ID ni yozing.</li></ol>
+    <form method="post"><label class="form-label">BotFather tokeni</label><input class="form-control mb-3" name="bot_token" type="password" autocomplete="off" placeholder="123456:ABC...">
+    <label class="form-label">Bot administratori Telegram ID si</label><input class="form-control mb-3" name="admin_tg_id" type="number" min="1" value="'''+(str(row['admin_tg_id']) if row and row['admin_tg_id'] else '')+'''" required>
+    <label class="form-label">Buyurtmalar guruhi ID si (ixtiyoriy)</label><input class="form-control mb-3" name="sex_group_id" type="number" value="'''+(str(row['sex_group_id']) if row and row['sex_group_id'] else '')+'''">
+    <label class="form-label">Katalog guruhi ID si (ixtiyoriy)</label><input class="form-control mb-3" name="catalog_group_id" type="number" value="'''+(str(row['catalog_group_id']) if row and row['catalog_group_id'] else '')+'''">
+    '''+('''<button name="action" value="save" class="btn btn-success w-100 mb-2">Sozlamalarni saqlash</button>''' if connected else '')+'''<button name="action" value="connect" class="btn btn-primary w-100">Botni ulash / tokenni almashtirish</button></form>'''+('''<hr><form method="post" class="d-grid gap-2 mb-3"><button name="action" value="check" class="btn btn-outline-primary">Botni tekshirish</button><button name="action" value="test_catalog" class="btn btn-outline-primary">Katalog guruhiga sinov xabari</button><button name="action" value="test_orders" class="btn btn-outline-primary">Buyurtmalar guruhiga sinov xabari</button></form><form method="post" onsubmit="return confirm('Botni uzmoqchimisiz?')"><input type="hidden" name="action" value="disconnect"><button class="btn btn-outline-danger w-100">Botni uzish</button></form>''' if connected else '')+'''
+    <p class="small text-muted mt-3 mb-0">Token shifrlangan holda markaziy bazada saqlanadi. Har bir kompaniya boti faqat o‘z kompaniyasi ma’lumotlari bilan ishlaydi. Bot ishlashi uchun PythonAnywhere’da webhook ishlatiladi.</p></div></main></body></html>'''
+    return html
+
+@app.route('/xa-sales/login',methods=['GET','POST'])
+def xa_sales_login():
+    if request.method=='POST':
+      u=(request.form.get('username') or '').strip(); p=request.form.get('password') or ''
+      if XA_OWNER_PASSWORD and u==XA_OWNER_LOGIN and hmac.compare_digest(p,XA_OWNER_PASSWORD):
+        session.clear(); session['xa_owner']=True; session['username']=u; session['role']='platform_owner'; return redirect(url_for('xa_sales_dashboard'))
+      return 'Xoji Aka login yoki parol xato.',401
+    return '<meta charset="utf-8"><h2>Xoji Aka — Platforma egasi</h2><form method="post"><input name="username" placeholder="Login"><input name="password" type="password" placeholder="Parol"><button>Kirish</button></form>'
+
+@app.route('/xa-sales/logout')
+def xa_sales_logout():
+    session.clear(); return redirect(url_for('xa_sales_login'))
+
+@app.route('/xa-sales',methods=['GET','POST'])
+def xa_sales_dashboard():
+    if not session.get('xa_owner'): return redirect('/xa-sales/login')
+    if request.method!='GET': return 'Xoji Aka: yangi korxona yaratish o‘chirilgan',403
+    return xa_page('<section><h2>Xoji Aka — tizim boshqaruvi</h2><p>Ichki korxona tizimi. Obuna va boshqa korxona yaratish o‘chirilgan.</p><div class="xa-owner-nav"><a href="/xoji-aka/">Korxona paneli</a><a href="/xa-sales/system">Tizim nazorati</a><a href="/xa-sales/backup-now">Zaxiralash</a><a href="/xa-sales/apk-versions">Agent APK versiyalari</a><a href="/xa-sales/delivery-versions">Ekspeditor APK versiyalari</a><a href="/xa-sales/logout">Chiqish</a></div></section>')
+
+@app.route('/xa-sales/enter/<tenant_id>',methods=['POST'])
+def xa_sales_enter_tenant(tenant_id):
+    if not session.get('xa_owner'): return redirect(url_for('xa_sales_login'))
+    pc=get_platform_connection(); row=pc.execute('SELECT id FROM tenants WHERE id=?',(tenant_id,)).fetchone(); pc.close()
+    if not row: return 'Kompaniya topilmadi',404
+    session['tenant_id']=tenant_id; session['logged_in']=True; session['username']='Xoji Aka egasi'; session['role']='platform_owner'; request.environ['xa.transfer']=tenant_id; return redirect(url_for('index'))
+
+@app.route('/workspace', methods=['GET'], endpoint='index')
 def operator_dashboard():
+  tid = session.get('tenant_id')
+  if not session.get('logged_in') or not tid: return redirect(url_for('login'))
+  tenant = xa_tenant(tid)
+  if not tenant: session.clear(); return redirect(url_for('login'))
+  if not session.get('xa_owner') and not xa_active(tenant):
+      return xa_page('<section><h2>{{name}} — Bosh panel</h2><p>Obuna faol emas. Ish modullari to‘lov tasdiqlangach ochiladi.</p><a href="/workspace">Bosh panel</a> · <a href="/logout">Chiqish</a></section><section>{{billing|safe}}</section>',name=tenant['name'],billing=tenant_subscription(embedded=True))
   default_day = datetime.now().strftime('%Y-%m-%d')
   start_date = request.args.get('start_date') or session.get('dashboard_start_date') or default_day
   end_date = request.args.get('end_date') or session.get('dashboard_end_date') or default_day
@@ -5064,9 +5796,9 @@ def operator_dashboard():
 
   agents_salary_data = []
   for u in users:
-      if 'agent' in (u['role'] or '').lower() or 'sex' in (u['role'] or '').lower():
+      if (u['role'] or '').lower() in ('agent','sex','agent,sex','ekspeditor','zavsklad'):
           u_dict = dict(u)
-          agent_orders = conn.execute("SELECT items_text, total_sum FROM orders WHERE agent_name = ? AND status != 'Bekor'", (u['name'],)).fetchall()
+          agent_orders = conn.execute("SELECT items_text, total_sum FROM orders WHERE agent_name = ? AND status != 'Bekor'", (u['name'],)).fetchall() if 'agent' in (u['role'] or '') or 'sex' in (u['role'] or '') else []
           
           calculated_salary = 0
           for ao in agent_orders:
@@ -5208,7 +5940,7 @@ def operator_dashboard():
   dashboard_shop_visits = conn.execute('SELECT * FROM shop_visits ORDER BY id DESC LIMIT 12').fetchall()
   dashboard_batches = conn.execute("SELECT * FROM stock_batches WHERE expiry_date!='' AND expiry_date<=? ORDER BY expiry_date LIMIT 30", ((datetime.now()+timedelta(days=30)).strftime('%Y-%m-%d'),)).fetchall()
   dashboard_low_products = [p for p in products if safe_number(p['min_stock']) > 0 and safe_number(p['stock']) <= safe_number(p['min_stock'])]
-  # Katta qarz chegarasi Render Environment orqali sozlanadi; standart 1 mln so'm.
+  # Katta qarz chegarasi PythonAnywhere .env orqali sozlanadi; standart 1 mln so'm.
   large_debt_threshold = safe_number(os.environ.get('LARGE_DEBT_THRESHOLD', '1000000'), 1000000, minimum=0)
   dashboard_large_debts = [dict(x) for x in conn.execute('SELECT id,name,debt FROM shops WHERE COALESCE(debt,0)>=? ORDER BY debt DESC LIMIT 30', (large_debt_threshold,)).fetchall()]
   dashboard_production = {}
@@ -5316,7 +6048,7 @@ def shop_turnover(shop_id):
     rows = conn.execute("SELECT * FROM orders WHERE shop_name=? AND substr(date,1,10) BETWEEN ? AND ? AND status!='Bekor' ORDER BY date,id", (shop['name'], start, end)).fetchall()
     total = sum(safe_number(r['total_sum']) for r in rows)
     conn.close()
-    template = """<!doctype html><html lang="uz"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Do‘kon oboroti</title><link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet"><body class="bg-light"><main class="container py-4"><a href="/" class="btn btn-outline-secondary btn-sm mb-3">Bosh panel</a><h3>{{ shop.name }} — Oborot</h3><form class="row g-2 my-3"><div class="col"><label>Dan</label><input type="date" class="form-control" name="start_date" value="{{ start }}"></div><div class="col"><label>Gacha</label><input type="date" class="form-control" name="end_date" value="{{ end }}"></div><div class="col-auto d-flex align-items-end"><button class="btn btn-primary">Qidirish</button></div></form><div class="alert alert-primary d-flex justify-content-between align-items-center flex-wrap gap-2"><span>Jami oborot: <b>{{ total|round|int }} so‘m</b> | Buyurtmalar: {{ rows|length }} ta</span><a class="btn btn-success btn-sm" href="/shop_turnover/{{ shop.id }}/excel?start_date={{ start }}&end_date={{ end }}">Excelga yuklash</a></div><div class="table-responsive"><table class="table table-sm table-striped bg-white"><thead><tr><th>Sana</th><th>Buyurtma</th><th>Agent</th><th>Mahsulotlar</th><th>Summa</th><th>Status</th></tr></thead><tbody>{% for r in rows %}<tr><td>{{ r.date }}</td><td>#{{ r.id }}</td><td>{{ r.agent_name }}</td><td><pre class="mb-0">{{ r.items_text }}</pre></td><td>{{ r.total_sum }}</td><td>{{ r.status }}</td></tr>{% else %}<tr><td colspan="6">Tanlangan davrda buyurtma yo‘q.</td></tr>{% endfor %}</tbody></table></div></main></body></html>"""
+    template = """<!doctype html><html lang="uz"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Do‘kon oboroti</title><link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet"><body class="bg-light"><main class="container py-4"><a href="/workspace#tab-dashboard" class="btn btn-outline-secondary btn-sm mb-3">Bosh panel</a><h3>{{ shop.name }} — Oborot</h3><form class="row g-2 my-3"><div class="col"><label>Dan</label><input type="date" class="form-control" name="start_date" value="{{ start }}"></div><div class="col"><label>Gacha</label><input type="date" class="form-control" name="end_date" value="{{ end }}"></div><div class="col-auto d-flex align-items-end"><button class="btn btn-primary">Qidirish</button></div></form><div class="alert alert-primary d-flex justify-content-between align-items-center flex-wrap gap-2"><span>Jami oborot: <b>{{ total|round|int }} so‘m</b> | Buyurtmalar: {{ rows|length }} ta</span><a class="btn btn-success btn-sm" href="/shop_turnover/{{ shop.id }}/excel?start_date={{ start }}&end_date={{ end }}">Excelga yuklash</a></div><div class="table-responsive"><table class="table table-sm table-striped bg-white"><thead><tr><th>Sana</th><th>Buyurtma</th><th>Agent</th><th>Mahsulotlar</th><th>Summa</th><th>Status</th></tr></thead><tbody>{% for r in rows %}<tr><td>{{ r.date }}</td><td>#{{ r.id }}</td><td>{{ r.agent_name }}</td><td><pre class="mb-0">{{ r.items_text }}</pre></td><td>{{ r.total_sum }}</td><td>{{ r.status }}</td></tr>{% else %}<tr><td colspan="6">Tanlangan davrda buyurtma yo‘q.</td></tr>{% endfor %}</tbody></table></div></main></body></html>"""
     return render_template_string(template, shop=shop, rows=rows, total=total, start=start, end=end)
 
 
@@ -5335,7 +6067,7 @@ def shop_turnover_excel(shop_id):
     wb = Workbook()
     ws = wb.active
     ws.title = 'Do‘kon oboroti'
-    ws.append(['XOJI AKA — DO‘KON OBOROTI'])
+    ws.append(['Xoji Aka — DO‘KON OBOROTI'])
     ws.append(["Do‘kon", shop['name']])
     ws.append(['Davr', f'{start} — {end}'])
     ws.append([])
@@ -5508,7 +6240,7 @@ AGENT_CATALOG_TEMPLATE = """
 </style>
 </head>
 <body><main class="wrap">
-<header class="top"><div><h1>🖼 XOJI AKA KATALOGI</h1><small>Mahsulotlarni slayd qilib ko‘ring</small></div><div class="counter" id="counter">0 / 0</div></header>
+<header class="top"><div><h1>🖼 Xoji Aka KATALOGI</h1><small>Mahsulotlarni slayd qilib ko‘ring</small></div><div class="counter" id="counter">0 / 0</div></header>
 {% if order_action_url %}
 <section class="stage" style="padding:14px;margin-bottom:14px">
   <form id="catalogOrderForm" method="POST" action="{{ order_action_url }}">
@@ -5579,18 +6311,19 @@ def agent_catalog_webapp(tg_id):
     order_action_url=None
     if 'agent' in (user['role'] or '').casefold() and 'admin' not in (user['role'] or '').casefold():
         if user['territory']:
-            shops=conn.execute("SELECT id,name,region FROM shops WHERE territory=? OR territory='' ORDER BY name",(user['territory'],)).fetchall()
+            shops=conn.execute("SELECT id,name,region FROM shops WHERE xa_active_flag=1 AND (territory=? OR territory='') ORDER BY name",(user['territory'],)).fetchall()
         else:
-            shops=conn.execute("SELECT id,name,region FROM shops ORDER BY name").fetchall()
-        order_action_url=url_for('agent_webapp',tg_id=tg_id,ts=request.args.get('ts'),sig=request.args.get('sig'))
+            shops=conn.execute("SELECT id,name,region FROM shops WHERE xa_active_flag=1 ORDER BY name").fetchall()
+        order_action_url=url_for('agent_webapp',tg_id=tg_id,tenant=request.args.get('tenant'),ts=request.args.get('ts'),sig=request.args.get('sig'))
     items=[]
     for row in rows:
         item=dict(row)
-        linked=conn.execute('SELECT name FROM products WHERE id=?',(item.get('product_id'),)).fetchone() if item.get('product_id') else None
+        linked=conn.execute('SELECT name FROM products WHERE xa_active_flag=1 AND id=?',(item.get('product_id'),)).fetchone() if item.get('product_id') else None
+        if item.get('product_id') and not linked: continue
         item['order_product_name']=linked['name'] if linked else item['name']
         image_value=item.get('image_filename') or ''
         if image_value.startswith(('http://','https://')):
-            item['image_src']=image_value
+            item['image_src']=xa_catalog_image_url(image_value)
         elif image_value:
             item['image_src']=url_for('catalog_image', filename=os.path.basename(image_value))
         else:
@@ -5667,7 +6400,7 @@ def catalog_add():
         if conn is not None:
             conn.rollback()
         app.logger.exception('Katalog rasmi yuklashda xato')
-        return 'Rasmni yuklashda xatolik yuz berdi. Render loglarini tekshiring.', 500
+        return 'Rasmni yuklashda xatolik yuz berdi. PythonAnywhere loglarini tekshiring.', 500
 
     finally:
         if conn is not None:
@@ -5703,6 +6436,15 @@ def catalog_delete(item_id):
 @app.route('/catalog', methods=['GET'])
 def public_catalog():
     """Do‘konchilar va guruh a’zolari uchun ochiq katalog havolasi."""
+    public_tenant_id = (request.args.get('tenant') or '').strip()
+    if public_tenant_id:
+        pc = get_platform_connection()
+        public_tenant = pc.execute('SELECT status FROM tenants WHERE id=?', (public_tenant_id,)).fetchone()
+        pc.close()
+        if not public_tenant or public_tenant['status'] != 'active':
+            return 'Katalog topilmadi yoki kompaniya faol emas.', 404
+        from flask import g
+        g.xa_public_tenant = public_tenant_id
     conn = get_db_connection()
     ensure_catalog_weight_column(conn)
     rows = conn.execute("""SELECT id,name,category,price,weight,description,image_filename,sort_order,product_id
@@ -5715,7 +6457,7 @@ def public_catalog():
         item=dict(row)
         value=item.get('image_filename') or ''
         if value.startswith(('http://','https://')):
-            item['image_src']=value
+            item['image_src']=xa_catalog_image_url(value)
         elif value:
             item['image_src']=url_for('catalog_image', filename=os.path.basename(value))
         else:
@@ -5760,7 +6502,7 @@ def catalog_update(item_id):
         conn.rollback()
         app.logger.exception('Katalog mahsulotini tahrirlashda xato')
         conn.close()
-        return 'Katalogni saqlashda xatolik. Render loglarini tekshiring.',500
+        return 'Katalogni saqlashda xatolik. PythonAnywhere loglarini tekshiring.',500
     conn.close()
     return redirect(url_for('index')+'#tab-catalog')
 
@@ -5809,10 +6551,12 @@ def catalog_category_move():
 def catalog_publish_group():
     if not session.get('logged_in'):
         return redirect(url_for('login'))
-    public_url=f'{WEB_BASE_URL}/catalog'
+    public_url=f'{WEB_BASE_URL}/catalog?tenant={session.get('tenant_id')}'
     try:
-        bot.send_message(CATALOG_GROUP_ID,
-            '🖼 <b>XOJI AKA — MAHSULOTLAR KATALOGI</b>\\n\\n'
+        if not get_tenant_group_id('catalog'):
+            return 'Katalog guruhi ID si Telegram bot sozlamalarida kiritilmagan.', 400
+        bot.send_message(get_tenant_group_id('catalog'),
+            '🖼 <b>Xoji Aka — MAHSULOTLAR KATALOGI</b>\\n\\n'
             'Do‘konchilar mahsulotlar, rasmlar, og‘irlik va narxlarni shu havola orqali ko‘rishlari mumkin:\\n'
             f'{public_url}',parse_mode='HTML',disable_web_page_preview=False)
     except Exception:
@@ -5824,9 +6568,9 @@ def catalog_publish_group():
 def send_public_catalog_link(message):
     if not is_admin_tg(message.from_user.id):
         return
-    public_url=f'{WEB_BASE_URL}/catalog'
+    public_url=f'{WEB_BASE_URL}/catalog?tenant={_current_tenant_id()}'
     bot.send_message(message.chat.id,
-        '🖼 <b>XOJI AKA — OCHIQ KATALOG</b>\\n'
+        '🖼 <b>Xoji Aka — OCHIQ KATALOG</b>\\n'
         'Do‘konchilar kuzatishi uchun havola:\\n'+public_url,
         parse_mode='HTML',disable_web_page_preview=False)
 
@@ -5843,7 +6587,7 @@ def web_add_order():
 
   conn = get_db_connection()
   ensure_business_plus_schema(conn)
-  if not shop_name or not conn.execute('SELECT 1 FROM shops WHERE name=?', (shop_name,)).fetchone():
+  if not shop_name or not conn.execute('SELECT 1 FROM shops WHERE xa_active_flag=1 AND name=?', (shop_name,)).fetchone():
     conn.close()
     return 'Tanlangan do‘kon topilmadi. Buyurtmani qayta ochib, do‘konni tanlang.', 400
   total_sum = 0
@@ -5860,7 +6604,7 @@ def web_add_order():
     if qty <= 0:
       continue
 
-    prod = conn.execute('SELECT optom_price, cost_price, stock, id FROM products WHERE name = ?', (p_name,)).fetchone()
+    prod = conn.execute('SELECT optom_price, cost_price, stock, id FROM products WHERE xa_active_flag=1 AND name = ?', (p_name,)).fetchone()
     if not prod:
       conn.rollback(); conn.close()
       return f'Mahsulot topilmadi: {p_name}', 400
@@ -5883,11 +6627,18 @@ def web_add_order():
   if found_items == 0:
     conn.rollback(); conn.close()
     return 'Buyurtmaga kamida bitta mahsulot va musbat miqdor kiriting.', 400
+  promo_quantities = {}
+  for item in excel_cart_items:
+    name=item['name']
+    promo_quantities[name]=promo_quantities.get(name,0)+item['qty']
+  for name, qty in promo_quantities.items():
+    product=conn.execute('SELECT id,optom_price FROM products WHERE xa_active_flag=1 AND name=?',(name,)).fetchone()
+    discount += xa_promo_discount(conn,product['id'],qty,product['optom_price'] or 0)
   if discount > total_sum:
     conn.rollback(); conn.close()
     return f'Chegirma jami summadan oshmasligi kerak. Jami: {total_sum:,.0f} so‘m.', 400
   final_sum = total_sum - discount
-  shop_credit = conn.execute('SELECT debt, credit_limit FROM shops WHERE name=?', (shop_name,)).fetchone()
+  shop_credit = conn.execute('SELECT debt, credit_limit FROM shops WHERE xa_active_flag=1 AND name=?', (shop_name,)).fetchone()
   if shop_credit and safe_number(shop_credit['credit_limit']) > 0 and shop_credit_used(conn, shop_name) + final_sum > safe_number(shop_credit['credit_limit']):
     limit_value = safe_number(shop_credit['credit_limit'])
     debt_value = shop_credit_used(conn, shop_name)
@@ -5901,70 +6652,74 @@ def web_add_order():
       (shop_name, agent_name, final_sum, items_text, bugun, 'optom', discount, comment, cost_total),
   )
   order_id = cursor.lastrowid
-  shop_info = conn.execute('SELECT phone, region, landmark FROM shops WHERE name=?', (shop_name,)).fetchone()
+  shop_info = conn.execute('SELECT phone, region, landmark FROM shops WHERE xa_active_flag=1 AND name=?', (shop_name,)).fetchone()
   shop_phone = (shop_info['phone'] or '').strip() if shop_info else ''
   shop_region = (shop_info['region'] or '').strip() if shop_info else ''
   shop_landmark = (shop_info['landmark'] or '').strip() if shop_info else ''
   conn.commit()
   conn.close()
 
-  try:
-    group_text = (
-        f'📝 <b>YANGI WEB BUYURTMA (#{order_id})</b>\n'
-        f"🏪 <b>Do'kon:</b> {html_escape(str(shop_name))}\n"
-        f'📍 <b>Orientir:</b> {html_escape(shop_landmark or "Kiritilmagan")}\n'
-        f'🗺 <b>Hudud:</b> {html_escape(shop_region or "Kiritilmagan")}\n'
-        f'☎️ <b>Telefon:</b> {html_escape(shop_phone or "Kiritilmagan")}\n'
-        f'👤 <b>Operator:</b> {html_escape(str(agent_name))}\n'
-        f'💬 <b>Izoh:</b> {html_escape(str(comment))}\n'
-        f'💰 <b>Jami summa:</b> {final_sum:,.0f} so\'m\n\n'
-        f'<b>Mahsulotlar:</b>\n{html_escape(items_text)}'
-    )
-    bot.send_message(SEX_GROUP_ID, group_text, parse_mode='HTML')
-  except Exception as e:
-    print('Web buyurtmani guruhga yuborish xatosi:', e)
+  notify_new_order(order_id,shop_name,agent_name,bugun,'optom',excel_cart_items,comment,final_sum,discount=discount,shop_info={'phone':shop_phone,'region':shop_region,'landmark':shop_landmark})
 
   return redirect(url_for('index'))
 
+
+def v6_change_status(conn, order_id, new_status, reason):
+    if new_status not in ('Yangi','Otgruzka','Yetkazildi','Bekor'):
+        raise ValueError('Status noto‘g‘ri.')
+    o=conn.execute('SELECT * FROM orders WHERE id=?',(order_id,)).fetchone()
+    if not o: raise ValueError('Buyurtma topilmadi.')
+    old=o['status']
+    if old==new_status: return
+    paid=safe_number(conn.execute('SELECT COALESCE(SUM(amount),0) FROM order_payments WHERE order_id=?',(order_id,)).fetchone()[0])
+    if paid>0 and old=='Yetkazildi' and new_status!='Yetkazildi':
+        raise ValueError(f'#{order_id}: to‘lov mavjud. Avval moliyaviy qaytarish hujjati kerak.')
+    if old not in ('Yangi','Otgruzka','Yetkazildi','Bekor'):
+        raise ValueError('Eski status noma’lum.')
+    # Old versions retained stock on cancellation. Only reverse releases recorded by V6.
+    ref=f'V6-order-{order_id}'
+    released=conn.execute('SELECT COALESCE(SUM(qty_change),0) FROM stock_movements WHERE reference=?',(ref,)).fetchone()[0]
+    direction=1 if new_status=='Bekor' else (-1 if old=='Bekor' and released>0 else 0)
+    if direction:
+        lines=parse_order_item_lines(o['items_text'])
+        raw=[x for x in (o['items_text'] or '').splitlines() if x.strip()]
+        if not lines or len(lines)!=len(raw): raise ValueError('Mahsulot tarkibini tekshirish kerak.')
+        for item in lines:
+            q=item['qty']; name=item['name']
+            pr=conn.execute('SELECT id,stock FROM products WHERE name=? AND xa_active_flag=1',(name,)).fetchall()
+            if len(pr)!=1 or q<=0: raise ValueError(f'Mahsulotni tekshiring: {name}')
+            if direction<0 and safe_number(pr[0]['stock'])<q: raise ValueError(f'Omborda yetmaydi: {name}')
+            conn.execute('UPDATE products SET stock=COALESCE(stock,0)+? WHERE id=?',(direction*q,pr[0]['id']))
+            record_stock_movement(conn,name,direction*q,'V6 status tuzatish',ref)
+    if (old=='Yetkazildi')!=(new_status=='Yetkazildi'):
+        delta=max(0,safe_number(o['total_sum'])-paid)*(1 if new_status=='Yetkazildi' else -1)
+        cur=conn.execute('UPDATE shops SET debt=COALESCE(debt,0)+? WHERE name=?',(delta,o['shop_name']))
+        if cur.rowcount!=1: raise ValueError('Do‘kon hisobini tekshiring.')
+    conn.execute('UPDATE orders SET status=? WHERE id=?',(new_status,order_id))
+    conn.execute('INSERT INTO order_status_history(order_id,status,changed_at) VALUES(?,?,?)',(order_id,new_status,datetime.now().strftime('%Y-%m-%d %H:%M:%S')))
+    log_audit(conn,'V6 status tuzatish','order',order_id,f'{old} -> {new_status}; sabab={reason}')
 
 @app.route('/update_status/<int:order_id>', methods=['POST'])
 def update_status(order_id):
-  new_status = request.form.get('status')
-  bugun = datetime.now().strftime('%Y-%m-%d %H:%M')
-  conn = get_db_connection()
-  
-  allowed_statuses = {'Yangi', 'Otgruzka', 'Yetkazildi', 'Bekor'}
-  if new_status not in allowed_statuses:
-      conn.close()
-      return 'Buyurtma holati noto‘g‘ri.', 400
-  ord_data = conn.execute("SELECT shop_name, total_sum, status FROM orders WHERE id = ?", (order_id,)).fetchone()
-  if not ord_data:
-      conn.close()
-      return 'Buyurtma topilmadi.', 404
-  # Qarz faqat yetkazilgan holatga kirganda qo‘shiladi, undan chiqganda qaytariladi.
-  old_delivered = ord_data['status'] == 'Yetkazildi'
-  new_delivered = new_status == 'Yetkazildi'
-  if old_delivered != new_delivered:
-      shop_name = ord_data['shop_name']
-      shop_res = conn.execute("SELECT debt FROM shops WHERE name = ?", (shop_name,)).fetchone()
-      if shop_res:
-          curr_debt = safe_number(shop_res['debt'])
-          paid_row = conn.execute('SELECT COALESCE(SUM(amount),0) AS paid FROM order_payments WHERE order_id=?', (order_id,)).fetchone()
-          unpaid_amount = max(0, safe_number(ord_data['total_sum']) - safe_number(paid_row['paid'] if paid_row else 0))
-          # Buyurtma yetkazilganda faqat qolgan qarz qo‘shiladi; holat qaytarilsa faqat shu qismi ayriladi.
-          delta = unpaid_amount * (1 if new_delivered else -1)
-          conn.execute("UPDATE shops SET debt = ? WHERE name = ?", (max(0, curr_debt + delta), shop_name))
-  conn.execute('UPDATE orders SET status = ? WHERE id = ?', (new_status, order_id))
-  log_audit(conn, 'Buyurtma holati o‘zgartirildi', 'order', order_id, f'{ord_data["status"] if ord_data else "?"} -> {new_status}')
-  conn.execute('INSERT INTO order_status_history (order_id, status, changed_at) VALUES (?, ?, ?)', (order_id, new_status, bugun))
-  conn.commit()
-  conn.close()
-  return redirect(url_for('index'))
+    if session.get('role') not in ('admin','platform_owner') and not session.get('xa_owner'):
+        return 'Ruxsat yo‘q',403
+    ids=[order_id] if order_id else list(dict.fromkeys(int(x) for x in request.form.get('ids','').split(',') if x.isdigit()))
+    reason=(request.form.get('reason') or '').strip()[:300]
+    if not ids or not reason: return 'Buyurtma va sababni kiriting.',400
+    conn=get_db_connection()
+    try:
+        conn.execute('BEGIN IMMEDIATE')
+        for oid in ids: v6_change_status(conn,oid,request.form.get('status'),reason)
+        conn.commit()
+    except Exception as exc:
+        conn.rollback(); return str(exc),400
+    finally: conn.close()
+    return redirect(url_for('index')+'#tab-orders')
 
 
 @app.route('/bulk_order_payments', methods=['POST'])
 def bulk_order_payments():
-    raw_ids = request.form.get('ids', '')
+    raw_ids = request.form.get('single_id') or request.form.get('ids', '')
     ids = list(dict.fromkeys(int(x) for x in raw_ids.split(',') if x.strip().isdigit()))
     if not ids:
         return 'Avval buyurtmalarni belgilang.', 400
@@ -5991,7 +6746,7 @@ def bulk_order_payments():
             if not shop:
                 raise ValueError(f"{order['shop_name']} do‘koni topilmadi")
             current_debt = safe_number(shop['debt'])
-            conn.execute('UPDATE shops SET debt=? WHERE name=?', (max(0, current_debt-amount), order['shop_name']))
+            conn.execute('UPDATE shops SET debt=? WHERE name=?', (current_debt-amount, order['shop_name']))
             conn.execute('INSERT INTO order_payments(order_id,shop_name,amount,payment_date,actor,note) VALUES(?,?,?,?,?,?)',
                          (order_id, order['shop_name'], amount, now, actor, 'Admin web panel — ommaviy kassaga kirim'))
             conn.execute('INSERT INTO incomes(source,amount,date) VALUES(?,?,?)',
@@ -6007,37 +6762,206 @@ def bulk_order_payments():
         return f'Kirim bajarilmadi: {exc}', 400
     conn.close()
     if processed == 0:
-        return redirect(url_for('index'))
-    return redirect(url_for('index'))
+        return redirect(url_for('index')+'#tab-orders')
+    return redirect(url_for('index')+'#tab-orders')
 
 
-@app.route('/login', methods=['GET', 'POST'])
-def login():
+
+def _platform_setting_value(conn, key, default=''):
+    row = conn.execute('SELECT value FROM platform_settings WHERE key=?', (key,)).fetchone()
+    return row['value'] if row else default
+
+def _tenant_monthly_price(tenant):
+    return int(tenant['base_price'] or 0) + max(0, int(tenant['agent_count'] or 0) - int(tenant['included_agents'] or 0)) * int(tenant['extra_agent_price'] or 0)
+
+def _create_platform_invoice(conn, tenant_id):
+    tenant = conn.execute('SELECT * FROM tenants WHERE id=?', (tenant_id,)).fetchone()
+    if not tenant:
+        raise ValueError('Mijoz kompaniya topilmadi.')
+    existing = conn.execute("SELECT id FROM platform_payments WHERE tenant_id=? AND status='pending' ORDER BY id DESC LIMIT 1", (tenant_id,)).fetchone()
+    if existing:
+        return int(existing['id'])
+    amount = _tenant_monthly_price(tenant)
+    now = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+    conn.execute("INSERT INTO platform_payments (tenant_id,amount,provider,provider_payment_id,status,period,created_at) VALUES(?,?,'bank_card',?,'pending','30 kun',?)",
+                 (tenant_id, amount, 'manual-' + uuid.uuid4().hex, now))
+    return int(conn.execute('SELECT last_insert_rowid()').fetchone()[0])
+
+@app.route('/xa-sales/payment-settings', methods=['GET','POST'])
+def xa_sales_payment_settings():
+    return "Xoji Aka ichki tizimi: to‘lov moduli o‘chirilgan",403
+    if not session.get('xa_owner'):
+        return redirect(url_for('xa_sales_login'))
+    conn = get_platform_connection()
+    message = ''
     if request.method == 'POST':
-        username = request.form.get('username')
-        password = request.form.get('password')
-        if ADMIN_PASSWORD and username == ADMIN_LOGIN and password == ADMIN_PASSWORD:
-            session.clear()
-            session['logged_in'] = True
-            session['username'] = username
-            session['role'] = 'admin'
-            try:
-                conn = get_db_connection()
-                log_audit(conn, 'Web panelga kirish', 'auth', username, 'Admin login muvaffaqiyatli')
-                conn.commit()
-                conn.close()
-            except Exception:
-                app.logger.exception('Kirish auditini yozishda xato')
-            return redirect(url_for('index'))
-        return "Login yoki parol xato! <a href='/login'>Qaytadan urinish</a>"
-    return '''
-        <form method="post" style="margin: 100px auto; width: 300px; font-family: sans-serif;">
-            <h2>Xoji-Aka Tizimi</h2>
-            <input type="text" name="username" placeholder="Login" required style="width:100%; padding:8px; margin-bottom:10px;"><br>
-            <input type="password" name="password" placeholder="Parol" required style="width:100%; padding:8px; margin-bottom:10px;"><br>
-            <button type="submit" style="width:100%; padding:10px; background:green; color:white; border:none;">Kirish</button>
-        </form>
-    '''
+        card = re.sub(r'[\s-]', '', request.form.get('bank_card') or '')
+        holder = (request.form.get('bank_holder') or '').strip()
+        note = (request.form.get('payment_note') or '').strip()[:500]
+        if card and not re.fullmatch(r'\d{16,20}', card):
+            message = 'Karta raqami 16–20 ta raqamdan iborat bo‘lishi kerak.'
+        else:
+            for key, value in [('bank_card',card),('bank_holder',holder),('payment_note',note),('bank_type',request.form.get('bank_type','UZCARD')),('bank_enabled','1' if request.form.get('bank_enabled') else '0')]:
+                conn.execute('INSERT INTO platform_settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',(key,value))
+            conn.commit()
+            message = 'To‘lov ma’lumotlari saqlandi.'
+    card = _platform_setting_value(conn,'bank_card')
+    holder = _platform_setting_value(conn,'bank_holder')
+    note = _platform_setting_value(conn,'payment_note')
+    conn.close()
+    c=get_platform_connection(); kind=_platform_setting_value(c,'bank_type') or 'UZCARD'; enabled=_platform_setting_value(c,'bank_enabled')!='0'; c.close()
+    return xa_page('''<section><a href="/xa-sales">← Boshqaruv</a><h2>Plastik karta sozlamalari</h2><p>{{message}}</p><form method="post"><label>Karta turi<select name="bank_type">{% for k in ['UZCARD','HUMO','VISA','MASTERCARD'] %}<option {% if k==kind %}selected{% endif %}>{{k}}</option>{% endfor %}</select></label><label>Karta raqami<input name="bank_card" value="{{card}}" required inputmode="numeric"></label><label>Karta egasi<input name="bank_holder" value="{{holder}}" required></label><label>Izoh<textarea name="payment_note">{{note}}</textarea></label><label><input type="checkbox" name="bank_enabled" {% if enabled %}checked{% endif %}> Faol karta</label><button>Saqlash</button></form></section>''',message=message,card=card,holder=holder,note=note,kind=kind,enabled=enabled)
+
+
+@app.route('/xa-sales/create-invoice/<tenant_id>', methods=['POST'])
+def xa_sales_create_invoice(tenant_id):
+    return "Xoji Aka ichki tizimi: to‘lov moduli o‘chirilgan",403
+    if not session.get('xa_owner'):
+        return redirect(url_for('xa_sales_login'))
+    conn = get_platform_connection()
+    try:
+        invoice_id = _create_platform_invoice(conn, tenant_id)
+        conn.commit()
+    except Exception as exc:
+        conn.rollback()
+        conn.close()
+        return 'Hisob-faktura yaratilmadi: ' + escape(str(exc)[:250]),400
+    conn.close()
+    return redirect('/xa-sales/payments?invoice='+str(invoice_id))
+
+@app.route('/xa-sales/payments')
+def xa_sales_payments():
+    return "Xoji Aka ichki tizimi: to‘lov moduli o‘chirilgan",403
+    if not session.get('xa_owner'):
+        return redirect(url_for('xa_sales_login'))
+    conn = get_platform_connection()
+    rows = conn.execute("SELECT p.*,t.name tenant_name FROM platform_payments p LEFT JOIN tenants t ON t.id=p.tenant_id ORDER BY CASE p.status WHEN 'pending' THEN 0 ELSE 1 END,p.id DESC LIMIT 200").fetchall()
+    conn.close()
+    html_rows = []
+    for row in rows:
+        receipt = '<a href="/xa-sales/receipt/'+str(row['id'])+'">Chekni ochish</a>' if row['receipt_blob'] else 'Chek yuborilmagan'
+        action = ''
+        if row['status'] == 'pending' and row['receipt_blob']:
+            action = '<form method="post" action="/xa-sales/confirm-payment/'+str(row['id'])+'"><button>Tasdiqlash (+30 kun)</button></form>'
+        html_rows.append('<tr><td>#'+str(row['id'])+'</td><td>'+escape(row['tenant_name'] or row['tenant_id'])+'</td><td>'+format(int(row['amount']),',')+' so‘m</td><td>'+escape(row['status'])+'</td><td>'+escape(row['created_at'])+'</td><td>'+receipt+'</td><td>'+escape(row['customer_note'] or '')+'</td><td>'+action+'</td></tr>')
+    return '<meta charset="utf-8"><main style="font:15px Arial;margin:24px"><a href="/xa-sales">← Boshqaruv markazi</a><h2>Mijoz to‘lovlari</h2><table border="1" cellpadding="8" style="border-collapse:collapse"><tr><th>ID</th><th>Mijoz</th><th>Summa</th><th>Holat</th><th>Sana</th><th>Chek</th><th>Izoh</th><th>Amal</th></tr>'+''.join(html_rows)+'</table></main>'
+
+@app.route('/xa-sales/confirm-payment/<int:payment_id>', methods=['POST'])
+def xa_sales_confirm_payment(payment_id):
+    return "Xoji Aka ichki tizimi: to‘lov moduli o‘chirilgan",403
+    if not session.get('xa_owner'):
+        return redirect(url_for('xa_sales_login'))
+    conn = get_platform_connection()
+    payment = conn.execute("SELECT * FROM platform_payments WHERE id=? AND status='pending'",(payment_id,)).fetchone()
+    if not payment or not payment['receipt_blob']:
+        conn.close()
+        return 'To‘lov cheki topilmadi yoki to‘lov allaqachon ko‘rilgan.',400
+    tenant = conn.execute('SELECT * FROM tenants WHERE id=?',(payment['tenant_id'],)).fetchone()
+    if not tenant:
+        conn.close()
+        return 'Mijoz topilmadi.',404
+    now_dt = datetime.now()
+    try:
+        old = datetime.strptime((tenant['subscription_expires_at'] or ''),'%Y-%m-%d') if tenant['subscription_expires_at'] else now_dt
+    except ValueError:
+        old = now_dt
+    base = old if old > now_dt else now_dt
+    expires = (base + timedelta(days=30)).strftime('%Y-%m-%d')
+    conn.execute("UPDATE platform_payments SET status='paid',confirmed_at=? WHERE id=?",(now_dt.strftime('%Y-%m-%d %H:%M:%S'),payment_id))
+    conn.execute("UPDATE tenants SET status='active',subscription_expires_at=? WHERE id=?",(expires,payment['tenant_id']))
+    conn.commit()
+    conn.close()
+    return redirect('/xa-sales/payments?confirmed=1')
+
+@app.route('/xa-sales/receipt/<int:payment_id>')
+def xa_sales_payment_receipt(payment_id):
+    return "Xoji Aka ichki tizimi: to‘lov moduli o‘chirilgan",403
+    if not session.get('xa_owner'):
+        return redirect(url_for('xa_sales_login'))
+    conn = get_platform_connection()
+    row = conn.execute('SELECT receipt_blob,receipt_name,receipt_mime FROM platform_payments WHERE id=?',(payment_id,)).fetchone()
+    conn.close()
+    if not row or not row['receipt_blob']:
+        return 'Chek topilmadi.',404
+    from io import BytesIO
+    return send_file(BytesIO(row['receipt_blob']),mimetype=row['receipt_mime'] or 'application/octet-stream',as_attachment=False,download_name=row['receipt_name'] or f'payment-{payment_id}')
+
+@app.route('/subscription', methods=['GET','POST'])
+def tenant_subscription(embedded=False):
+    return '' if embedded else redirect('/xoji-aka/workspace')
+    if not session.get('logged_in') or not session.get('tenant_id'):
+        return redirect(url_for('login'))
+    tenant_id = session['tenant_id']
+    conn = get_platform_connection()
+    tenant = conn.execute('SELECT * FROM tenants WHERE id=?',(tenant_id,)).fetchone()
+    if not tenant:
+        conn.close()
+        session.clear()
+        return redirect(url_for('login'))
+    if request.method == 'POST':
+        payment_id = int(request.form.get('payment_id') or 0)
+        upload = request.files.get('receipt')
+        note = (request.form.get('customer_note') or '').strip()[:500]
+        if not upload or not upload.filename:
+            conn.close()
+            return 'To‘lov chekini biriktiring.',400
+        filename = secure_filename(upload.filename) or 'payment-proof'
+        ext = os.path.splitext(filename)[1].lower()
+        if ext not in {'.jpg','.jpeg','.png','.webp','.pdf'}:
+            conn.close()
+            return 'Chek JPG, PNG, WEBP yoki PDF bo‘lishi kerak.',400
+        payload = upload.read()
+        if not payload or len(payload) > 8*1024*1024:
+            conn.close()
+            return 'Chek bo‘sh yoki 8 MB dan katta.',400
+        invoice = conn.execute("SELECT id FROM platform_payments WHERE id=? AND tenant_id=? AND status='pending'",(payment_id,tenant_id)).fetchone()
+        if not invoice:
+            conn.close()
+            return 'Kutilayotgan hisob-faktura topilmadi.',404
+        conn.execute('UPDATE platform_payments SET receipt_blob=?,receipt_name=?,receipt_mime=?,customer_note=? WHERE id=?',(sqlite3.Binary(payload),filename,upload.mimetype or 'application/octet-stream',note,payment_id))
+        conn.commit()
+        conn.close()
+        return redirect('/workspace?sent=1#tab-subscription')
+    if tenant['status']!='blocked' and not xa_active(tenant):
+        _create_platform_invoice(conn,tenant_id); conn.commit()
+    invoices = conn.execute('SELECT * FROM platform_payments WHERE tenant_id=? ORDER BY id DESC LIMIT 30',(tenant_id,)).fetchall()
+    card = _platform_setting_value(conn,'bank_card')
+    holder = _platform_setting_value(conn,'bank_holder')
+    note = _platform_setting_value(conn,'payment_note')
+    if _platform_setting_value(conn,'bank_enabled')=='0': card=holder=note=''
+    conn.close()
+    pending = next((x for x in invoices if x['status']=='pending'),None)
+    expiry = tenant['subscription_expires_at'] or 'Hali faollashtirilmagan'
+    html = '<meta charset="utf-8"><main style="font:16px Arial;background:#f3f6fb;padding:24px;max-width:680px;margin:auto"><h2>Xoji Aka — Obuna va to‘lov</h2><p>Korxona: <b>'+escape(tenant['name'])+'</b></p><p>Holat: <b>'+escape(tenant['status'])+'</b></p><p>Obuna oxiri: '+escape(expiry)+'</p>'
+    if request.args.get('sent') == '1':
+        html += '<p style="color:green">Chek yuborildi. Admin tekshiruvini kuting.</p>'
+    if pending:
+        html += '<h3>To‘lov uchun</h3><p>Summa: <b>'+format(int(pending['amount']),',')+' so‘m</b> / '+escape(pending['period'])+'</p>'
+        html += '<p>Karta: <b style="font-size:22px">'+escape(card or 'Karta hali kiritilmagan')+'</b></p><p>Karta egasi: <b>'+escape(holder or '—')+'</b></p><p>'+escape(note)+'</p>'
+        html += '<form action="/subscription" method="post" enctype="multipart/form-data"><input type="hidden" name="payment_id" value="'+str(pending['id'])+'"><label>To‘lov cheki (JPG, PNG, WEBP yoki PDF)</label><input type="file" name="receipt" accept=".jpg,.jpeg,.png,.webp,.pdf" required><label>Izoh (ixtiyoriy)</label><input name="customer_note" style="width:100%;padding:10px"><button style="padding:12px">Chekni yuborish</button></form>'
+    else:
+        html += '<p>Kutilayotgan hisob-faktura yo‘q. Xoji Aka administratori bilan bog‘laning.</p>'
+    html += '<h3>To‘lovlar tarixi</h3><ul>'
+    for item in invoices:
+        html += '<li>#'+str(item['id'])+' — '+format(int(item['amount']),',')+' so‘m — '+escape(item['status'])+'</li>'
+    html += '</ul></main>'
+    if embedded: return html.replace('<meta charset="utf-8">','')
+    return redirect('/workspace'+('?sent=1' if request.args.get('sent')=='1' else '')+'#tab-subscription')
+
+
+@app.route('/login', methods=['GET','POST'])
+def login():
+    if request.method=='POST':
+      username=(request.form.get('username') or '').strip(); password=request.form.get('password') or ''
+      try:
+        pc=get_platform_connection(); t=pc.execute('SELECT * FROM tenants WHERE admin_login=?',(username,)).fetchone(); pc.close()
+        if t and t['status'] in ('active','pending_payment') and check_password_hash(t['admin_password_hash'],password):
+          session.clear(); session.permanent=True; session['logged_in']=True; session['username']=username; session['role']='admin'; session['tenant_id']=t['id']
+          request.environ['xa.transfer']=t['id']
+          return redirect('/workspace#tab-dashboard')
+      except Exception: app.logger.exception('Tenant login tekshiruvida xato')
+      return 'Login yoki parol xato.',401
+    return '<meta charset="utf-8"><h2>Xoji Aka — Mijoz kabineti</h2><form method="post"><input name="username" placeholder="Admin login" required><input name="password" type="password" placeholder="Parol" required><button>Kirish</button></form><a href="/xa-sales/login">Xoji Aka egasi kirishi</a>'
 
 
 @app.route('/print_nakladnoy')
@@ -6068,7 +6992,7 @@ def print_multiple_nakladnoy():
     wb = Workbook()
     ws = wb.active
     ws.title = 'Zavsklad yig‘indi'
-    ws['A1'] = 'XOJI AKA FACTORY — ZAVSKLAD UCHUN YIG‘INDI NAKLADNOY'
+    ws['A1'] = 'Xoji Aka — ZAVSKLAD UCHUN YIG‘INDI NAKLADNOY'
     ws['A1'].font = Font(name='Arial', size=14, bold=True)
     ws['A2'] = f"Buyurtmalar: {', '.join('#'+str(o['id']) for o in selected)}"
     ws['A3'] = f"Sana: {datetime.now().strftime('%Y-%m-%d %H:%M')}"
@@ -6097,7 +7021,7 @@ def print_multiple_nakladnoy():
     ws = wb.create_sheet(title=f'Zakaz_{order_id}')
     ws.sheet_view.showGridLines = True
 
-    ws['A1'] = f'XOJI AKA FACTORY — NAKLADNOY #{order_id}'
+    ws['A1'] = f'Xoji Aka — NAKLADNOY #{order_id}'
     ws['A1'].font = Font(name='Arial', size=14, bold=True)
     ws['A3'] = f"Do'kon: {order['shop_name']}"
     ws['B3'] = f"Sana: {order['date']}"
@@ -6162,7 +7086,7 @@ tfoot td{font-weight:700}
 <div class="sheet">
 {% for copy_no in [1,2] %}
 <section class="copy">
-<h3>XOJI AKA — NAKLADNOY №{{ order.id }} <span style="font-size:6pt">({{ copy_no }}-nusxa)</span></h3>
+<h3>Xoji Aka — NAKLADNOY №{{ order.id }} <span style="font-size:6pt">({{ copy_no }}-nusxa)</span></h3>
 <div class="meta"><b>Do‘kon:</b> {{ order.shop_name }}<br><b>Agent:</b> {{ order.agent_name }}<br><b>Sana:</b> {{ order.date }}<br><b>Narx turi:</b> {{ order.price_type or '—' }}{% if order.comment %}<br><b>Izoh:</b> {{ order.comment }}{% endif %}</div>
 <table><thead><tr><th style="width:7%">№</th><th style="width:39%">Mahsulot</th><th style="width:15%">Soni</th><th style="width:19%">Narxi</th><th style="width:20%">Jami</th></tr></thead>
 <tbody>{% for item in items %}<tr><td class="num">{{ loop.index }}</td><td>{{ item.name }}</td><td class="num">{{ item.qty }}</td><td class="num">{{ '{:,.0f}'.format(item.price) }}</td><td class="num">{{ '{:,.0f}'.format(item.amount) }}</td></tr>{% else %}<tr><td colspan="5">Mahsulotlar topilmadi</td></tr>{% endfor %}</tbody>
@@ -6210,7 +7134,9 @@ def add_stock():
 
   conn = get_db_connection()
   if product_select == 'NEW':
-    name = request.form.get('new_product_name')
+    name = (request.form.get('new_product_name') or '').strip()
+    if not name or conn.execute('SELECT 1 FROM products WHERE xa_active_flag=1 AND lower(trim(name))=lower(trim(?))',(name,)).fetchone():
+      conn.close(); return 'Mahsulot nomi bo‘sh yoki shu nomdagi faol mahsulot mavjud.',400
     category = request.form.get('new_product_category', 'Boshqa')
     conn.execute(
         'INSERT INTO products (name, category, stock, cost_price, optom_price, chakana_price) VALUES (?, ?, ?, ?, ?, ?)',
@@ -6219,7 +7145,7 @@ def add_stock():
     prod_name_for_history = name
   else:
     conn.execute(
-        'UPDATE products SET stock = stock + ?, cost_price = ?, optom_price = ? WHERE name = ?',
+        'UPDATE products SET stock = stock + ?, cost_price = ?, optom_price = ? WHERE name = ? AND xa_active_flag=1',
         (qty, cost_price, optom_price, product_select),
     )
     prod_name_for_history = product_select
@@ -6236,6 +7162,51 @@ def add_stock():
   conn.commit()
   conn.close()
   return redirect(url_for('index'))
+
+
+@app.context_processor
+def xa_shop_bulk_context():
+  return {'xa_shop_bulk_token': lambda: uuid.uuid4().hex}
+
+@app.route('/pay_debt_bulk', methods=['POST'])
+def pay_debt_bulk():
+  xa_pro_access('clients')
+  xa_pro_post()
+  mode=request.form.get('mode')
+  token=request.form.get('token','')
+  if mode not in ('payment','opening','set') or not token or len(token)>100: abort(400)
+  rows=[]
+  try:
+    for key in request.form:
+      if not key.startswith('amount_'): continue
+      raw=request.form[key].strip()
+      if not raw: continue
+      sid=int(key[7:]); amount=int(raw)
+      if abs(amount)>1000000000000 or (mode!='payment' and amount<0): raise ValueError()
+      if amount or mode=='set': rows.append((sid,amount))
+  except ValueError: return 'Noto‘g‘ri summa.',400
+  if not rows: return 'Summa kiritilmadi.',400
+  conn=get_db_connection()
+  try:
+    conn.execute('BEGIN IMMEDIATE')
+    conn.execute('CREATE TABLE IF NOT EXISTS xa_shop_bulk_tokens (token TEXT PRIMARY KEY)')
+    if conn.execute('SELECT 1 FROM xa_shop_bulk_tokens WHERE token=?',(token,)).fetchone():
+      conn.rollback(); return redirect(url_for('index')+'#tab-clients')
+    conn.execute('INSERT INTO xa_shop_bulk_tokens VALUES (?)',(token,))
+    today=datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+    for sid,amount in rows:
+      shop=conn.execute('SELECT id,name,debt FROM shops WHERE id=?',(sid,)).fetchone()
+      if not shop: raise ValueError('Do‘kon topilmadi')
+      old=float(shop['debt'] or 0)
+      new=old-amount if mode=='payment' else old+amount if mode=='opening' else amount
+      conn.execute('UPDATE shops SET debt=? WHERE id=?',(new,sid))
+      if mode=='payment' and amount>0: conn.execute('INSERT INTO incomes (source,amount,date) VALUES (?,?,?)',(f"Qarz to‘lovi ({shop['name']})",amount,today))
+      conn.execute('INSERT INTO audit_log (actor,action,entity,entity_id,details,date) VALUES (?,?,?,?,?,?)',(current_actor(),'Ommaviy '+mode,'shop',str(sid),f'{shop["name"]}: {old} -> {new}; summa={amount}; token={token}',today))
+    conn.commit()
+  except Exception:
+    conn.rollback(); app.logger.exception('Ommaviy qarz amali'); return 'Amal bajarilmadi. Hech qanday summa saqlanmadi.',400
+  finally: conn.close()
+  return redirect(url_for('index')+'#tab-clients')
 
 
 @app.route('/pay_debt', methods=['POST'])
@@ -6289,7 +7260,7 @@ def add_income():
   conn.execute('INSERT INTO incomes (source, amount, date) VALUES (?, ?, ?)', (source, amount, today))
   conn.commit()
   conn.close()
-  return redirect(url_for('index'))
+  return redirect(url_for('index')+'#tab-kassa')
 
 
 @app.route('/add_expense', methods=['POST'])
@@ -6302,7 +7273,7 @@ def add_expense():
   conn.execute('INSERT INTO expenses (reason, amount, date) VALUES (?, ?, ?)', (reason, amount, today))
   conn.commit()
   conn.close()
-  return redirect(url_for('index'))
+  return redirect(url_for('index')+'#tab-kassa')
 
 
 @app.route('/add_advance', methods=['POST'])
@@ -6316,13 +7287,13 @@ def add_advance():
   conn.execute('INSERT INTO advances (worker_name, amount, date, reason) VALUES (?, ?, ?, ?)', (worker_name, amount, today, request.form.get('reason', '').strip()))
   conn.commit()
   conn.close()
-  return redirect(url_for('index'))
+  return redirect(url_for('index')+'#tab-kassa')
 
 
 @app.route('/logout')
 def logout():
-  session.pop('logged_in', None)
-  return redirect(url_for('login'))
+  tid=session.get('tenant_id'); session.clear()
+  return redirect('/'+tid+'/' if tid else '/')
 
 
 @app.route('/export_excel')
@@ -6519,12 +7490,12 @@ def run_visit_reminders():
         time.sleep(45)
 
 
-# ================= XOJI AKA: KENGAYTIRILGAN BIZNES MODULLARI =================
+# ================= Xoji Aka: KENGAYTIRILGAN BIZNES MODULLARI =================
 BUSINESS_PLUS_TEMPLATE = r'''<!doctype html>
 <html lang="uz"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Xoji Aka — {{section_title}}</title>
 <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet"><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.0/font/bootstrap-icons.css">
 <style>body{background:#f4f6fb;color:#1e293b}.card{border:0;border-radius:14px;box-shadow:0 4px 18px #15234a0d}.table{font-size:13px}.module-nav a{white-space:nowrap}.muted{color:#64748b}</style></head><body>
-<main class="container-fluid p-3 p-lg-4"><div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-3"><div><h3 class="mb-1">⭐ Xoji Aka — {{section_title}}</h3><div class="muted">Faqat shu yo‘nalishga tegishli boshqaruv vositalari · {{today}}</div></div><div class="d-flex gap-2 flex-wrap"><a id="exportCurrentPage" href="/export_excel?view=section:finance" class="btn btn-success">📥 Shu sahifani Excelga olish</a><a href="/#tab-dashboard" class="btn btn-outline-secondary">← Bosh panel</a></div></div>
+<main class="container-fluid p-3 p-lg-4"><div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-3"><div><h3 class="mb-1">⭐ Xoji Aka — {{section_title}}</h3><div class="muted">Faqat shu yo‘nalishga tegishli boshqaruv vositalari · {{today}}</div></div><div class="d-flex gap-2 flex-wrap"><a id="exportCurrentPage" href="/export_excel?view=section:finance" class="btn btn-success">📥 Shu sahifani Excelga olish</a><a href="/workspace#tab-dashboard" class="btn btn-outline-secondary">← Bosh panel</a></div></div>
 <div class="module-nav d-flex flex-wrap gap-2 mb-4">
 <a class="btn btn-sm {% if section=='finance' %}btn-primary{% else %}btn-outline-primary{% endif %}" href="/business_plus?section=finance">💰 Moliya</a>
 <a class="btn btn-sm {% if section=='agents' %}btn-primary{% else %}btn-outline-primary{% endif %}" href="/business_plus?section=agents">👥 Agentlar</a>
@@ -6580,7 +7551,7 @@ def ensure_business_plus_schema(conn):
     conn.execute('''CREATE TABLE IF NOT EXISTS stock_receipt_items (id INTEGER PRIMARY KEY AUTOINCREMENT, receipt_id INTEGER NOT NULL, product_id INTEGER, product_name TEXT NOT NULL, qty REAL NOT NULL, unit_cost REAL DEFAULT 0, optom_price REAL DEFAULT 0, batch_code TEXT DEFAULT '', produced_date TEXT DEFAULT '', expiry_date TEXT DEFAULT '')''')
     conn.execute('''CREATE TABLE IF NOT EXISTS staff_locations (id INTEGER PRIMARY KEY AUTOINCREMENT, tg_id INTEGER, staff_name TEXT, latitude REAL NOT NULL, longitude REAL NOT NULL, accuracy REAL DEFAULT 0, recorded_at TEXT NOT NULL, purpose TEXT DEFAULT 'Ish tashrifi')''')
     conn.execute('''CREATE TABLE IF NOT EXISTS daily_report_settings (id INTEGER PRIMARY KEY CHECK(id=1), enabled INTEGER DEFAULT 1, send_time TEXT DEFAULT '20:00')''')
-    conn.execute("INSERT OR IGNORE INTO daily_report_settings (id,enabled,send_time) VALUES (1,1,'20:00')")
+    conn.execute("INSERT OR IGNORE INTO daily_report_settings (id,enabled,send_time) VALUES (1,0,'20:00')")
     # Ishlab chiqarish: xomashyo, retsept, partiya va harakatlar.
     conn.execute('''CREATE TABLE IF NOT EXISTS raw_materials (
         id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE COLLATE NOCASE,
@@ -6666,7 +7637,7 @@ def director_mobile_dashboard():
         net = safe_number(r['revenue'])-safe_number(r['cost'])-safe_number(e)
     finally:
         conn.close()
-    tpl=r"""<!doctype html><html lang="uz"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Xoji Aka — Rahbar paneli</title><link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet"><style>body{background:#f3f6fb;color:#172033}.wrap{max-width:1100px;margin:auto;padding:14px}.tile{border:0;border-radius:16px;box-shadow:0 4px 18px #15234a0d}.muted{color:#64748b}.metric{font-size:clamp(1.25rem,4vw,2rem);font-weight:800;overflow-wrap:anywhere}.quick a{min-width:125px}</style></head><body><main class="wrap"><div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-3"><div><h3 class="mb-0">📱 Xoji Aka — Rahbar paneli</h3><small class="muted">{{today}} · Tezkor boshqaruv</small></div><a class="btn btn-outline-secondary" href="/">To‘liq bosh panel</a></div><div class="row g-3 mb-3">{% for title,value,color in [('Bugungi tushum',revenue,'primary'),('Taxminiy sof foyda',net,'success'),('Umumiy do‘kon qarzi',debt,'danger'),('Buyurtmalar',orders,'dark')] %}<div class="col-6 col-lg-3"><div class="card tile p-3 h-100"><div class="muted small">{{title}}</div><div class="metric text-{{color}}">{{'{:,.0f}'.format(value)}}{% if title!='Buyurtmalar' %}<small class="fs-6"> so‘m</small>{% else %}<small class="fs-6"> ta</small>{% endif %}</div></div></div>{% endfor %}</div><div class="quick d-flex flex-wrap gap-2 mb-3"><a class="btn btn-primary" href="/#tab-orders">🛒 Buyurtmalar</a><a class="btn btn-success" href="/#tab-inventory">📦 Sklad</a><a class="btn btn-warning" href="/#tab-kassa">💰 Kassa</a><a class="btn btn-outline-dark" href="/audit_history">📜 Harakatlar tarixi</a></div><div class="row g-3"><div class="col-lg-6"><div class="card tile p-3"><h5>💳 Eng katta qarzlar</h5>{% for x in debts %}<div class="d-flex justify-content-between border-bottom py-2 gap-2"><b>{{x.name}}</b><span class="text-danger fw-bold text-nowrap">{{'{:,.0f}'.format(x.debt)}} so‘m</span></div>{% else %}<small class="muted">Qarz mavjud emas.</small>{% endfor %}</div></div><div class="col-lg-6"><div class="card tile p-3"><h5>🔔 Ombor ogohlantirishlari</h5><div>Kam qoldiq: <b>{{low|length}}</b></div>{% for x in low %}<div class="text-danger small">{{x.name}} — {{x.stock}} / minimum {{x.min_stock}}</div>{% endfor %}<hr><div>Muddati 30 kun ichida tugaydigan partiyalar: <b>{{batches|length}}</b></div>{% for x in batches %}<div class="text-danger small">{{x.product_name}} — {{x.expiry_date}} — {{x.qty}}</div>{% endfor %}</div></div><div class="col-12"><div class="card tile p-3"><h5>🏭 Sex holati</h5><div>Xodimlar: <b>{{workers}}</b> · Bugun davomat qaydi bor: <b>{{attendance}}</b></div><small class="muted">Davomat va sex xodimlari ro‘yxati to‘liq bosh paneldagi Kassa / Davomat bo‘limida boshqariladi.</small></div></div></div></main></body></html>"""
+    tpl=r"""<!doctype html><html lang="uz"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Xoji Aka — Rahbar paneli</title><link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet"><style>body{background:#f3f6fb;color:#172033}.wrap{max-width:1100px;margin:auto;padding:14px}.tile{border:0;border-radius:16px;box-shadow:0 4px 18px #15234a0d}.muted{color:#64748b}.metric{font-size:clamp(1.25rem,4vw,2rem);font-weight:800;overflow-wrap:anywhere}.quick a{min-width:125px}</style></head><body><main class="wrap"><div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-3"><div><h3 class="mb-0">📱 Xoji Aka — Rahbar paneli</h3><small class="muted">{{today}} · Tezkor boshqaruv</small></div><a class="btn btn-outline-secondary" href="/workspace#tab-dashboard">To‘liq bosh panel</a></div><div class="row g-3 mb-3">{% for title,value,color in [('Bugungi tushum',revenue,'primary'),('Taxminiy sof foyda',net,'success'),('Umumiy do‘kon qarzi',debt,'danger'),('Buyurtmalar',orders,'dark')] %}<div class="col-6 col-lg-3"><div class="card tile p-3 h-100"><div class="muted small">{{title}}</div><div class="metric text-{{color}}">{{'{:,.0f}'.format(value)}}{% if title!='Buyurtmalar' %}<small class="fs-6"> so‘m</small>{% else %}<small class="fs-6"> ta</small>{% endif %}</div></div></div>{% endfor %}</div><div class="quick d-flex flex-wrap gap-2 mb-3"><a class="btn btn-primary" href="/workspace#tab-orders">🛒 Buyurtmalar</a><a class="btn btn-success" href="/workspace#tab-inventory">📦 Sklad</a><a class="btn btn-warning" href="/workspace#tab-kassa">💰 Kassa</a><a class="btn btn-outline-dark" href="/audit_history">📜 Harakatlar tarixi</a></div><div class="row g-3"><div class="col-lg-6"><div class="card tile p-3"><h5>💳 Eng katta qarzlar</h5>{% for x in debts %}<div class="d-flex justify-content-between border-bottom py-2 gap-2"><b>{{x.name}}</b><span class="text-danger fw-bold text-nowrap">{{'{:,.0f}'.format(x.debt)}} so‘m</span></div>{% else %}<small class="muted">Qarz mavjud emas.</small>{% endfor %}</div></div><div class="col-lg-6"><div class="card tile p-3"><h5>🔔 Ombor ogohlantirishlari</h5><div>Kam qoldiq: <b>{{low|length}}</b></div>{% for x in low %}<div class="text-danger small">{{x.name}} — {{x.stock}} / minimum {{x.min_stock}}</div>{% endfor %}<hr><div>Muddati 30 kun ichida tugaydigan partiyalar: <b>{{batches|length}}</b></div>{% for x in batches %}<div class="text-danger small">{{x.product_name}} — {{x.expiry_date}} — {{x.qty}}</div>{% endfor %}</div></div><div class="col-12"><div class="card tile p-3"><h5>🏭 Sex holati</h5><div>Xodimlar: <b>{{workers}}</b> · Bugun davomat qaydi bor: <b>{{attendance}}</b></div><small class="muted">Davomat va sex xodimlari ro‘yxati to‘liq bosh paneldagi Kassa / Davomat bo‘limida boshqariladi.</small></div></div></div></main></body></html>"""
     return render_template_string(tpl,today=today,revenue=safe_number(r['revenue']),net=net,debt=safe_number(debt),orders=int(r['n']),debts=top_debts,low=low,batches=batches,workers=workers,attendance=attendance)
 
 
@@ -6683,7 +7654,7 @@ def global_search():
     suppliers=conn.execute('SELECT id,name,phone,note FROM suppliers WHERE name LIKE ? OR phone LIKE ? ORDER BY name LIMIT 30',(like,like)).fetchall()
     receipts=conn.execute('SELECT id,supplier_name,invoice_no,receipt_date,total_amount FROM stock_receipts WHERE supplier_name LIKE ? OR invoice_no LIKE ? ORDER BY id DESC LIMIT 30',(like,like)).fetchall()
     conn.close()
-    tpl='''<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet"><main class="container-fluid py-4"><div class="d-flex justify-content-between flex-wrap gap-2"><h3>🔎 Qidiruv: {{q}}</h3><a class="btn btn-outline-secondary" href="/">Bosh panel</a></div><form class="input-group my-3" style="max-width:700px"><input class="form-control" name="q" value="{{q}}" placeholder="Do‘kon, mahsulot, buyurtma, postavshik..."><button class="btn btn-primary">Qidirish</button></form><div class="row g-3"><div class="col-lg-6"><div class="card p-3"><h5>Do‘konlar ({{shops|length}})</h5>{% for x in shops %}<div class="border-bottom py-2"><b>{{x.name}}</b> · Qarz {{'{:,.0f}'.format(x.debt or 0)}} so‘m · <a href="/shop_turnover/{{x.id}}">Tarix</a></div>{% else %}<small>Natija yo‘q</small>{% endfor %}</div></div><div class="col-lg-6"><div class="card p-3"><h5>Mahsulotlar ({{products|length}})</h5>{% for x in products %}<div class="border-bottom py-2"><b>{{x.name}}</b> · {{x.category}} · Qoldiq {{x.stock}} <a href="/#tab-inventory">Sklad</a></div>{% else %}<small>Natija yo‘q</small>{% endfor %}</div></div><div class="col-lg-7"><div class="card p-3"><h5>Buyurtmalar ({{orders|length}})</h5>{% for x in orders %}<div class="border-bottom py-2">#{{x.id}} · <b>{{x.shop_name}}</b> · {{x.agent_name}} · {{'{:,.0f}'.format(x.total_sum or 0)}} so‘m · {{x.status}} · {{x.date}}</div>{% else %}<small>Natija yo‘q</small>{% endfor %}</div></div><div class="col-lg-5"><div class="card p-3"><h5>Xodimlar va agentlar ({{staff|length}})</h5>{% for x in staff %}<div class="border-bottom py-2"><b>{{x.name}}</b> · {{x.role}} · {{x.phone}}</div>{% else %}<small>Natija yo‘q</small>{% endfor %}</div></div><div class="col-lg-6"><div class="card p-3"><h5>Postavshiklar ({{suppliers|length}})</h5>{% for x in suppliers %}<div class="border-bottom py-2"><b>{{x.name}}</b> · {{x.phone}} · {{x.note}}</div>{% else %}<small>Natija yo‘q</small>{% endfor %}<a class="mt-2" href="/stock_receipts">Kirim va postavshiklarni boshqarish</a></div></div><div class="col-lg-6"><div class="card p-3"><h5>Kirim hujjatlari ({{receipts|length}})</h5>{% for x in receipts %}<div class="border-bottom py-2">#{{x.id}} · <b>{{x.supplier_name}}</b> · {{x.invoice_no or '—'}} · {{x.receipt_date}} · {{'{:,.0f}'.format(x.total_amount or 0)}} so‘m · <a href="/stock_receipt/{{x.id}}">Ochish / tahrirlash</a></div>{% else %}<small>Natija yo‘q</small>{% endfor %}</div></div></div></main>'''
+    tpl='''<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet"><main class="container-fluid py-4"><div class="d-flex justify-content-between flex-wrap gap-2"><h3>🔎 Qidiruv: {{q}}</h3><a class="btn btn-outline-secondary" href="/workspace#tab-dashboard">Bosh panel</a></div><form class="input-group my-3" style="max-width:700px"><input class="form-control" name="q" value="{{q}}" placeholder="Do‘kon, mahsulot, buyurtma, postavshik..."><button class="btn btn-primary">Qidirish</button></form><div class="row g-3"><div class="col-lg-6"><div class="card p-3"><h5>Do‘konlar ({{shops|length}})</h5>{% for x in shops %}<div class="border-bottom py-2"><b>{{x.name}}</b> · Qarz {{'{:,.0f}'.format(x.debt or 0)}} so‘m · <a href="/shop_turnover/{{x.id}}">Tarix</a></div>{% else %}<small>Natija yo‘q</small>{% endfor %}</div></div><div class="col-lg-6"><div class="card p-3"><h5>Mahsulotlar ({{products|length}})</h5>{% for x in products %}<div class="border-bottom py-2"><b>{{x.name}}</b> · {{x.category}} · Qoldiq {{x.stock}} <a href="/workspace#tab-inventory">Sklad</a></div>{% else %}<small>Natija yo‘q</small>{% endfor %}</div></div><div class="col-lg-7"><div class="card p-3"><h5>Buyurtmalar ({{orders|length}})</h5>{% for x in orders %}<div class="border-bottom py-2">#{{x.id}} · <b>{{x.shop_name}}</b> · {{x.agent_name}} · {{'{:,.0f}'.format(x.total_sum or 0)}} so‘m · {{x.status}} · {{x.date}}</div>{% else %}<small>Natija yo‘q</small>{% endfor %}</div></div><div class="col-lg-5"><div class="card p-3"><h5>Xodimlar va agentlar ({{staff|length}})</h5>{% for x in staff %}<div class="border-bottom py-2"><b>{{x.name}}</b> · {{x.role}} · {{x.phone}}</div>{% else %}<small>Natija yo‘q</small>{% endfor %}</div></div><div class="col-lg-6"><div class="card p-3"><h5>Postavshiklar ({{suppliers|length}})</h5>{% for x in suppliers %}<div class="border-bottom py-2"><b>{{x.name}}</b> · {{x.phone}} · {{x.note}}</div>{% else %}<small>Natija yo‘q</small>{% endfor %}<a class="mt-2" href="/stock_receipts">Kirim va postavshiklarni boshqarish</a></div></div><div class="col-lg-6"><div class="card p-3"><h5>Kirim hujjatlari ({{receipts|length}})</h5>{% for x in receipts %}<div class="border-bottom py-2">#{{x.id}} · <b>{{x.supplier_name}}</b> · {{x.invoice_no or '—'}} · {{x.receipt_date}} · {{'{:,.0f}'.format(x.total_amount or 0)}} so‘m · <a href="/stock_receipt/{{x.id}}">Ochish / tahrirlash</a></div>{% else %}<small>Natija yo‘q</small>{% endfor %}</div></div></div></main>'''
     return render_template_string(tpl,q=q,shops=shops,products=products,orders=orders,staff=staff,suppliers=suppliers,receipts=receipts)
 
 @app.route('/audit_history')
@@ -6695,11 +7666,11 @@ def audit_history():
             like='%'+q+'%'; rows=conn.execute('SELECT * FROM audit_log WHERE actor LIKE ? OR action LIKE ? OR entity LIKE ? OR details LIKE ? ORDER BY id DESC LIMIT 500',(like,like,like,like)).fetchall()
         else: rows=conn.execute('SELECT * FROM audit_log ORDER BY id DESC LIMIT 300').fetchall()
     finally: conn.close()
-    tpl='''<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet"><main class="container-fluid py-4"><div class="d-flex justify-content-between align-items-center flex-wrap gap-2"><h3>📜 Tizim harakatlari tarixi</h3><a class="btn btn-outline-secondary" href="/">Bosh panel</a></div><form class="input-group my-3" style="max-width:520px"><input class="form-control" name="q" value="{{q}}" placeholder="Xodim, amal yoki tafsilot"><button class="btn btn-primary">Qidirish</button></form><div class="table-responsive card p-2"><table class="table table-sm table-striped"><thead><tr><th>Sana</th><th>Xodim</th><th>Amal</th><th>Bo‘lim</th><th>ID</th><th>Tafsilot</th></tr></thead><tbody>{% for r in rows %}<tr><td>{{r.date}}</td><td>{{r.actor}}</td><td>{{r.action}}</td><td>{{r.entity}}</td><td>{{r.entity_id}}</td><td style="min-width:240px">{{r.details}}</td></tr>{% else %}<tr><td colspan="6">Tarix yozuvlari topilmadi.</td></tr>{% endfor %}</tbody></table></div><small class="text-muted">Oxirgi 300 yozuv ko‘rsatiladi; qidiruvda 500 tagacha.</small></main>'''
+    tpl='''<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet"><main class="container-fluid py-4"><div class="d-flex justify-content-between align-items-center flex-wrap gap-2"><h3>📜 Tizim harakatlari tarixi</h3><a class="btn btn-outline-secondary" href="/workspace#tab-dashboard">Bosh panel</a></div><form class="input-group my-3" style="max-width:520px"><input class="form-control" name="q" value="{{q}}" placeholder="Xodim, amal yoki tafsilot"><button class="btn btn-primary">Qidirish</button></form><div class="table-responsive card p-2"><table class="table table-sm table-striped"><thead><tr><th>Sana</th><th>Xodim</th><th>Amal</th><th>Bo‘lim</th><th>ID</th><th>Tafsilot</th></tr></thead><tbody>{% for r in rows %}<tr><td>{{r.date}}</td><td>{{r.actor}}</td><td>{{r.action}}</td><td>{{r.entity}}</td><td>{{r.entity_id}}</td><td style="min-width:240px">{{r.details}}</td></tr>{% else %}<tr><td colspan="6">Tarix yozuvlari topilmadi.</td></tr>{% endfor %}</tbody></table></div><small class="text-muted">Oxirgi 300 yozuv ko‘rsatiladi; qidiruvda 500 tagacha.</small></main>'''
     return render_template_string(tpl,rows=rows,q=q)
 
 STOCK_RECEIPT_TEMPLATE = r'''<!doctype html><html lang="uz"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Xoji Aka — Postavshik va kirim</title><link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet"><style>body{background:#f4f6fb;color:#1e293b}.card{border:0;border-radius:14px;box-shadow:0 4px 18px #15234a0d}.muted{color:#64748b}.table td{vertical-align:middle}</style></head><body><main class="container-fluid p-3 p-lg-4"><div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-3"><div><h3>📥 Postavshiklar va partiyaviy kirim</h3><div class="muted">Bitta hujjatda ko‘p mahsulot kirimi · kirimlarni keyin tahrirlash mumkin</div></div><a class="btn btn-outline-secondary" href="/business_plus?section=warehouse">← Skladga qaytish</a></div>
-<div class="row g-3"><div class="col-xl-7"><div class="card p-3"><h5>{{ 'Kirimni tahrirlash #' ~ receipt.id if receipt else 'Yangi kirim hujjati' }}</h5><form method="post" action="{{ '/stock_receipt/' ~ receipt.id if receipt else '/stock_receipts' }}" id="receiptForm"><div class="row g-2 mb-3"><div class="col-md-6"><label class="form-label">Postavshik nomi</label><input class="form-control" name="supplier_name" list="supplierList" value="{{receipt.supplier_name if receipt else ''}}" placeholder="Masalan: Baraka Trade" required><datalist id="supplierList">{% for sp in suppliers %}<option value="{{sp.name}}">{% endfor %}</datalist></div><div class="col-md-6"><label class="form-label">Telefon</label><input class="form-control" name="supplier_phone" value="{{supplier_phone}}" placeholder="+998..."></div><div class="col-md-4"><label class="form-label">Nakladnoy / hujjat №</label><input class="form-control" name="invoice_no" value="{{receipt.invoice_no if receipt else ''}}"></div><div class="col-md-4"><label class="form-label">Kirim sanasi</label><input class="form-control" type="date" name="receipt_date" value="{{receipt.receipt_date if receipt else today}}" required></div><div class="col-md-4"><label class="form-label">Izoh</label><input class="form-control" name="note" value="{{receipt.note if receipt else ''}}"></div></div><div class="d-flex justify-content-between align-items-center mb-2"><h6 class="mb-0">Kirim qilinadigan mahsulotlar</h6><button type="button" class="btn btn-sm btn-outline-primary" onclick="addRow()">+ Mahsulot qo‘shish</button></div><div class="table-responsive"><table class="table table-sm table-bordered" id="itemsTable"><thead><tr><th style="min-width:170px">Mahsulot</th><th>Miqdor</th><th>Kelish narxi</th><th>Optom narxi</th><th>Partiya №</th><th>Ishlab chiqarilgan</th><th>Yaroqlilik</th><th></th></tr></thead><tbody>{% for it in items %}<tr><td><select class="form-select form-select-sm" name="product_id[]" required><option value="">Mahsulot</option>{% for p in products %}<option value="{{p.id}}" {% if p.id==it.product_id %}selected{% endif %}>{{p.name}}</option>{% endfor %}</select></td><td><input class="form-control form-control-sm" type="number" min="0.001" step="0.001" name="qty[]" value="{{it.qty}}" required></td><td><input class="form-control form-control-sm" type="number" min="0" step="any" name="unit_cost[]" value="{{it.unit_cost}}" required></td><td><input class="form-control form-control-sm" type="number" min="0" step="any" name="optom_price[]" value="{{it.optom_price}}"></td><td><input class="form-control form-control-sm" name="batch_code[]" value="{{it.batch_code}}"></td><td><input class="form-control form-control-sm" type="date" name="produced_date[]" value="{{it.produced_date}}"></td><td><input class="form-control form-control-sm" type="date" name="expiry_date[]" value="{{it.expiry_date}}"></td><td><button type="button" class="btn btn-sm btn-outline-danger" onclick="this.closest('tr').remove()">×</button></td></tr>{% else %}<tr><td><select class="form-select form-select-sm" name="product_id[]" required><option value="">Mahsulot</option>{% for p in products %}<option value="{{p.id}}">{{p.name}}</option>{% endfor %}</select></td><td><input class="form-control form-control-sm" type="number" min="0.001" step="0.001" name="qty[]" required></td><td><input class="form-control form-control-sm" type="number" min="0" step="any" name="unit_cost[]" required></td><td><input class="form-control form-control-sm" type="number" min="0" step="any" name="optom_price[]"></td><td><input class="form-control form-control-sm" name="batch_code[]"></td><td><input class="form-control form-control-sm" type="date" name="produced_date[]"></td><td><input class="form-control form-control-sm" type="date" name="expiry_date[]"></td><td><button type="button" class="btn btn-sm btn-outline-danger" onclick="this.closest('tr').remove()">×</button></td></tr>{% endfor %}</tbody></table></div><div class="d-flex justify-content-end align-items-center py-2"><span class="fw-bold">Taxminiy kirim jami: <span class="text-success" id="receiptTotalPreview">0</span> so‘m</span></div><button class="btn btn-success w-100 mt-2">{{'O‘zgarishlarni saqlash' if receipt else 'Barcha mahsulotlarni bitta hujjat bilan kirim qilish'}}</button></form></div></div>
+<div class="row g-3"><div class="col-xl-7"><div class="card p-3"><h5>{{ 'Kirimni tahrirlash #' ~ receipt.id if receipt else 'Yangi kirim hujjati' }}</h5><form method="post" action="{{ '/stock_receipt/' ~ receipt.id if receipt else '/stock_receipts' }}" id="receiptForm">{% if receipt %}<label>Tuzatish sababi</label><input class="form-control mb-2" name="correction_reason" required>{% endif %}<a href="/warehouse_history">Ombor o‘zgarishlari tarixi</a><div class="row g-2 mb-3"><div class="col-md-6"><label class="form-label">Postavshik nomi</label><input class="form-control" name="supplier_name" list="supplierList" value="{{receipt.supplier_name if receipt else ''}}" placeholder="Masalan: Baraka Trade" required><datalist id="supplierList">{% for sp in suppliers %}<option value="{{sp.name}}">{% endfor %}</datalist></div><div class="col-md-6"><label class="form-label">Telefon</label><input class="form-control" name="supplier_phone" value="{{supplier_phone}}" placeholder="+998..."></div><div class="col-md-4"><label class="form-label">Nakladnoy / hujjat №</label><input class="form-control" name="invoice_no" value="{{receipt.invoice_no if receipt else ''}}"></div><div class="col-md-4"><label class="form-label">Kirim sanasi</label><input class="form-control" type="date" name="receipt_date" value="{{receipt.receipt_date if receipt else today}}" required></div><div class="col-md-4"><label class="form-label">Izoh</label><input class="form-control" name="note" value="{{receipt.note if receipt else ''}}"></div></div><div class="d-flex justify-content-between align-items-center mb-2"><h6 class="mb-0">Kirim qilinadigan mahsulotlar</h6><button type="button" class="btn btn-sm btn-outline-primary" onclick="addRow()">+ Mahsulot qo‘shish</button></div><div class="table-responsive"><table class="table table-sm table-bordered" id="itemsTable"><thead><tr><th style="min-width:170px">Mahsulot</th><th>Miqdor</th><th>Kelish narxi</th><th>Optom narxi</th><th>Partiya №</th><th>Ishlab chiqarilgan</th><th>Yaroqlilik</th><th></th></tr></thead><tbody>{% for it in items %}<tr><td><select class="form-select form-select-sm" name="product_id[]" required><option value="">Mahsulot</option>{% for p in products %}<option value="{{p.id}}" {% if p.id==it.product_id %}selected{% endif %}>{{p.name}}</option>{% endfor %}</select></td><td><input class="form-control form-control-sm" type="number" min="0.001" step="0.001" name="qty[]" value="{{it.qty}}" required></td><td><input class="form-control form-control-sm" type="number" min="0" step="any" name="unit_cost[]" value="{{it.unit_cost}}" required></td><td><input class="form-control form-control-sm" type="number" min="0" step="any" name="optom_price[]" value="{{it.optom_price}}"></td><td><input class="form-control form-control-sm" name="batch_code[]" value="{{it.batch_code}}"></td><td><input class="form-control form-control-sm" type="date" name="produced_date[]" value="{{it.produced_date}}"></td><td><input class="form-control form-control-sm" type="date" name="expiry_date[]" value="{{it.expiry_date}}"></td><td><button type="button" class="btn btn-sm btn-outline-danger" onclick="this.closest('tr').remove()">×</button></td></tr>{% else %}<tr><td><select class="form-select form-select-sm" name="product_id[]" required><option value="">Mahsulot</option>{% for p in products %}<option value="{{p.id}}">{{p.name}}</option>{% endfor %}</select></td><td><input class="form-control form-control-sm" type="number" min="0.001" step="0.001" name="qty[]" required></td><td><input class="form-control form-control-sm" type="number" min="0" step="any" name="unit_cost[]" required></td><td><input class="form-control form-control-sm" type="number" min="0" step="any" name="optom_price[]"></td><td><input class="form-control form-control-sm" name="batch_code[]"></td><td><input class="form-control form-control-sm" type="date" name="produced_date[]"></td><td><input class="form-control form-control-sm" type="date" name="expiry_date[]"></td><td><button type="button" class="btn btn-sm btn-outline-danger" onclick="this.closest('tr').remove()">×</button></td></tr>{% endfor %}</tbody></table></div><div class="d-flex justify-content-end align-items-center py-2"><span class="fw-bold">Taxminiy kirim jami: <span class="text-success" id="receiptTotalPreview">0</span> so‘m</span></div><button class="btn btn-success w-100 mt-2">{{'O‘zgarishlarni saqlash' if receipt else 'Barcha mahsulotlarni bitta hujjat bilan kirim qilish'}}</button></form></div></div>
 <div class="col-xl-5"><div class="card p-3"><h5>🏢 Postavshiklar</h5><p class="muted small">Avval postavshikni shu yerda ro‘yxatga qo‘shing. Keyin kirim hujjatida ro‘yxatdan tanlaysiz. Har bir postavshik nomi, telefoni va izohini keyin tahrirlash mumkin.</p><form method="post" action="/supplier/add" class="border rounded p-2 mb-3"><div class="mb-2"><label class="form-label small fw-bold">Yangi postavshik nomi</label><input class="form-control" name="name" placeholder="Masalan: Baraka Trade" required></div><div class="row g-2"><div class="col-6"><input class="form-control" name="phone" placeholder="Telefon"></div><div class="col-6"><input class="form-control" name="note" placeholder="Izoh"></div></div><button class="btn btn-success w-100 mt-2">+ Postavshikni saqlash</button></form><h6 class="fw-bold">Mavjud postavshiklar ({{suppliers|length}})</h6>{% for sp in suppliers %}<form method="post" action="/supplier/{{sp.id}}/edit" class="row g-2 border-bottom py-2"><div class="col-5"><input class="form-control form-control-sm" name="name" value="{{sp.name}}" required></div><div class="col-4"><input class="form-control form-control-sm" name="phone" value="{{sp.phone}}" placeholder="Telefon"></div><div class="col-3"><button class="btn btn-sm btn-outline-primary w-100">Saqlash</button></div><div class="col-12"><input class="form-control form-control-sm" name="note" value="{{sp.note}}" placeholder="Izoh"></div></form>{% else %}<p class="muted">Hali postavshik qo‘shilmagan. Yuqoridagi forma orqali birinchi postavshikni kiriting.</p>{% endfor %}</div></div></div>
 <div class="card p-3 mt-3"><h5>📚 Kirim hujjatlari tarixi</h5><div class="table-responsive"><table class="table table-sm table-hover"><thead><tr><th>Sana</th><th>Postavshik</th><th>Hujjat №</th><th>Mahsulotlar</th><th>Jami</th><th></th></tr></thead><tbody>{% for r in receipts %}<tr><td>{{r.receipt_date}}</td><td>{{r.supplier_name}}</td><td>{{r.invoice_no or '—'}}</td><td>{{r.item_count}} xil</td><td>{{'{:,.0f}'.format(r.total_amount)}} so‘m</td><td><a class="btn btn-sm btn-outline-primary" href="/stock_receipt/{{r.id}}">Tahrirlash</a></td></tr>{% else %}<tr><td colspan="6" class="text-center muted">Kirim hujjatlari hali yo‘q.</td></tr>{% endfor %}</tbody></table></div></div></main>
 <script>const productOptions={{ product_options|safe }};function calcReceiptTotal(){let total=0;document.querySelectorAll('#itemsTable tbody tr').forEach(tr=>{const q=parseFloat(tr.querySelector('[name="qty[]"]')?.value||0)||0;const c=parseFloat(tr.querySelector('[name="unit_cost[]"]')?.value||0)||0;total+=q*c;});const el=document.getElementById('receiptTotalPreview');if(el)el.textContent=new Intl.NumberFormat('uz-UZ',{maximumFractionDigits:0}).format(total);}function addRow(){const tr=document.createElement('tr');tr.innerHTML='<td><select class="form-select form-select-sm" name="product_id[]" required>'+productOptions+'</select></td><td><input class="form-control form-control-sm" type="number" min="0.001" step="0.001" name="qty[]" required></td><td><input class="form-control form-control-sm" type="number" min="0" step="any" name="unit_cost[]" required></td><td><input class="form-control form-control-sm" type="number" min="0" step="any" name="optom_price[]"></td><td><input class="form-control form-control-sm" name="batch_code[]"></td><td><input class="form-control form-control-sm" type="date" name="produced_date[]"></td><td><input class="form-control form-control-sm" type="date" name="expiry_date[]"></td><td><button type="button" class="btn btn-sm btn-outline-danger" onclick="this.closest(\'tr\').remove();calcReceiptTotal()">×</button></td>';document.querySelector('#itemsTable tbody').appendChild(tr);calcReceiptTotal();}document.addEventListener('input',e=>{if(e.target.matches('[name="qty[]"],[name="unit_cost[]"]'))calcReceiptTotal();});document.addEventListener('click',e=>{if(e.target.closest('#itemsTable .btn-outline-danger'))setTimeout(calcReceiptTotal,0);});document.addEventListener('DOMContentLoaded',calcReceiptTotal);calcReceiptTotal();</script></body></html>''' 
@@ -6722,6 +7693,70 @@ def _stock_receipt_page(receipt_id=None):
     import json as _json
     opts='<option value="">Mahsulot</option>'+''.join(f'<option value="{int(p["id"])}">{str(p["name"]).replace("&","&amp;").replace("<","&lt;").replace(">","&gt;")}</option>' for p in products)
     return render_template_string(STOCK_RECEIPT_TEMPLATE,receipt=receipt,items=items,suppliers=suppliers,products=products,supplier_phone=supplier_phone,receipts=receipts,today=datetime.now().strftime('%Y-%m-%d'),product_options=_json.dumps(opts))
+
+
+def xa_active_schema(conn):
+    for table in ('shops','products'):
+        cols={row[1] for row in conn.execute(f'PRAGMA table_info({table})')}
+        if cols and 'xa_active_flag' not in cols:
+            try: conn.execute(f'ALTER TABLE {table} ADD COLUMN xa_active_flag INTEGER NOT NULL DEFAULT 1')
+            except sqlite3.OperationalError:
+                if 'xa_active_flag' not in {row[1] for row in conn.execute(f'PRAGMA table_info({table})')}: raise
+
+@app.post('/update_shop/<int:entity_id>/active')
+@app.post('/update_product/<int:entity_id>/active')
+def xa_entity_active(entity_id):
+    if not session.get('logged_in') or not session.get('tenant_id') or (session.get('role') not in ('admin','platform_owner') and not session.get('xa_owner')): abort(403)
+    xa_pro_post()
+    table='shops' if request.path.startswith('/update_shop/') else 'products'
+    flag=1 if request.form.get('active')=='1' else 0
+    c=get_db_connection()
+    try:
+        c.execute('BEGIN IMMEDIATE')
+        row=c.execute(f'SELECT * FROM {table} WHERE id=?',(entity_id,)).fetchone()
+        if not row: abort(404)
+        if table=='products' and not flag and safe_number(row['stock'])!=0: return 'Avval mahsulot qoldig‘ini tartibga keltiring.',400
+        if table=='products' and flag and c.execute('SELECT 1 FROM products WHERE id<>? AND xa_active_flag=1 AND lower(trim(name))=lower(trim(?))',(entity_id,row['name'])).fetchone(): return 'Shu nomdagi faol mahsulot mavjud.',400
+        c.execute(f'UPDATE {table} SET xa_active_flag=? WHERE id=?',(flag,entity_id))
+        if table=='products' and not flag: c.execute('UPDATE catalog_items SET active=0 WHERE product_id=?',(entity_id,))
+        log_audit(c,'Faollik o‘zgartirildi',table,entity_id,str(flag)); c.commit()
+    finally: c.close()
+    return redirect(url_for('index')+('#tab-clients' if table=='shops' else '#tab-inventory'))
+
+def warehouse_audit_connection(conn):
+    xa_active_schema(conn)
+    # Temporary triggers are connection-local; the journal itself is durable.
+    conn.execute("CREATE TABLE IF NOT EXISTS warehouse_changes (id INTEGER PRIMARY KEY, entity TEXT, entity_id INTEGER, action TEXT, before_data TEXT, after_data TEXT, actor TEXT, reason TEXT, created_at TEXT)")
+    def actor():
+        if has_request_context():
+            return str(session.get('username') or ('APK' if request.path.startswith('/apk/') else 'Web'))
+        return 'Telegram / tizim'
+    conn.create_function('xa_actor',0,actor)
+    conn.create_function('xa_reason',0,lambda: str(request.form.get('correction_reason') or request.path) if has_request_context() and not request.path.startswith('/apk/') else 'APK / tizim')
+    for table, cols in {'products':['name','stock','cost_price','optom_price','chakana_price','category'], 'stock_receipts':['supplier_name','invoice_no','receipt_date','total_amount','note'], 'stock_receipt_items':['receipt_id','product_id','product_name','qty','unit_cost','optom_price','batch_code','produced_date','expiry_date']}.items():
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",(table,)).fetchone(): continue
+        def snapshot(prefix):
+            return 'json_object('+','.join("'%s',%s.%s"%(c,prefix,c) for c in cols)+')'
+        for action in ('INSERT','UPDATE','DELETE'):
+            before=snapshot('OLD') if action!='INSERT' else 'NULL'
+            after=snapshot('NEW') if action!='DELETE' else 'NULL'
+            ident='OLD.id' if action=='DELETE' else 'NEW.id'
+            condition=' WHEN '+before+' IS NOT '+after if action=='UPDATE' else ''
+            conn.execute(f"CREATE TEMP TRIGGER IF NOT EXISTS xa_audit_{table}_{action} AFTER {action} ON main.{table}{condition} BEGIN INSERT INTO warehouse_changes(entity,entity_id,action,before_data,after_data,actor,reason,created_at) VALUES('{table}',{ident},'{action}',{before},{after},xa_actor(),xa_reason(),datetime('now','+5 hours')); END")
+    return conn
+
+@app.route('/warehouse_history')
+def warehouse_history():
+    if not session.get('tenant_id') or not session.get('logged_in') or session.get('role') not in ('admin','platform_owner'): return 'Ruxsat yo‘q',403
+    if 'inventory' not in xa_modules(xa_tenant(session['tenant_id'])): return 'Ruxsat yo‘q',403
+    with get_db_connection() as c:
+        rows=c.execute('SELECT * FROM warehouse_changes ORDER BY id DESC LIMIT 500').fetchall()
+    if request.args.get('excel')=='1':
+        w=Workbook(); sh=w.active; sh.append(['ID','Obyekt','Obyekt ID','Amal','Oldingi','Keyingi','Xodim','Sabab','Sana'])
+        for r in rows:
+            sh.append([("'"+v if isinstance(v,str) and v.startswith(('=','+','-','@')) else v) for v in tuple(r)])
+        b=io.BytesIO(); w.save(b); b.seek(0); return send_file(b,as_attachment=True,download_name='ombor_tarixi.xlsx')
+    return render_template_string('<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><style>body{font:15px Arial;margin:24px;color:#12243b}table{border-collapse:collapse;width:100%}td,th{padding:9px;border:1px solid #ddd;overflow-wrap:anywhere}pre{white-space:pre-wrap;max-width:400px}a{color:#2563eb}</style><a href="/workspace">Bosh panel</a> · <a href="/stock_receipts">Kirimlar</a> · <a href="?excel=1">Excel eksport</a><h2>Ombor o‘zgarishlari tarixi</h2><p>Oxirgi 500 ta yangi operatsiya. Vaqt: Toshkent.</p><table><tr><th>Sana / xodim</th><th>Obyekt / amal</th><th>Oldingi</th><th>Keyingi</th><th>Sabab</th></tr>{% for r in rows %}<tr><td>{{r.created_at}}<br>{{r.actor}}</td><td>{{r.entity}} #{{r.entity_id}} {{r.action}}</td><td><pre>{{r.before_data or \'—\'}}</pre></td><td><pre>{{r.after_data or \'—\'}}</pre></td><td>{{r.reason}}</td></tr>{% endfor %}</table>',rows=rows)
 
 @app.route('/stock_receipts',methods=['GET','POST'])
 def stock_receipts():
@@ -6751,7 +7786,7 @@ def stock_receipts():
             if not pr: raise ValueError('Mahsulot topilmadi.')
             amount=q*c; total+=amount
             conn.execute('INSERT INTO stock_receipt_items(receipt_id,product_id,product_name,qty,unit_cost,optom_price,batch_code,produced_date,expiry_date) VALUES(?,?,?,?,?,?,?,?,?)',(rid,pid,pr['name'],q,c,op,code,produced,expiry))
-            conn.execute('UPDATE products SET stock=COALESCE(stock,0)+?,cost_price=?,optom_price=CASE WHEN ?>0 THEN ? ELSE optom_price END WHERE id=?',(q,c,op,op,pid))
+            conn.execute('UPDATE products SET stock=COALESCE(stock,0)+?,cost_price=?,optom_price=CASE WHEN ?>0 THEN ? ELSE optom_price END WHERE id=?',(q, (max(0,float(pr['stock'] or 0))*float(pr['cost_price'] or 0)+q*c)/(max(0,float(pr['stock'] or 0))+q),op,op,pid))
             record_stock_movement(conn,pr['name'],q,'Postavshik kirimi',f'{supplier_name} / #{rid}')
             if code or produced or expiry:
                 conn.execute('INSERT INTO stock_batches(product_name,batch_code,qty,produced_date,expiry_date,unit_cost,created_at,actor,receipt_id) VALUES(?,?,?,?,?,?,?,?,?)',(pr['name'],code,q,produced,expiry,c,stamp,current_actor(),rid))
@@ -6765,6 +7800,7 @@ def stock_receipts():
 def stock_receipt_edit(receipt_id):
     if not session.get('logged_in'): return redirect(url_for('login'))
     if request.method=='GET': return _stock_receipt_page(receipt_id)
+    if not request.form.get('correction_reason','').strip(): return 'Tuzatish sababini kiriting.',400
     supplier_name=(request.form.get('supplier_name') or '').strip()
     pids=request.form.getlist('product_id[]'); qtys=request.form.getlist('qty[]'); costs=request.form.getlist('unit_cost[]'); prices=request.form.getlist('optom_price[]'); codes=request.form.getlist('batch_code[]'); produced_dates=request.form.getlist('produced_date[]'); expiries=request.form.getlist('expiry_date[]')
     lines=[]
@@ -6786,9 +7822,10 @@ def stock_receipt_edit(receipt_id):
         new_totals={}
         for x in lines: new_totals[x[0]]=new_totals.get(x[0],0)+x[1]
         for pid in set(old_totals)|set(new_totals):
-            pr=conn.execute('SELECT name FROM products WHERE id=?',(pid,)).fetchone()
+            pr=conn.execute('SELECT name,stock FROM products WHERE id=?',(pid,)).fetchone()
             if not pr: raise ValueError('Kirimdagi mahsulot bazadan topilmadi.')
             delta=new_totals.get(pid,0)-old_totals.get(pid,0)
+            if float(pr['stock'] or 0)+delta<0: raise ValueError('Tuzatish qoldiqni manfiy qiladi.')
             if delta: conn.execute('UPDATE products SET stock=COALESCE(stock,0)+? WHERE id=?',(delta,pid)); record_stock_movement(conn,pr['name'],delta,'Kirim hujjati tahriri',f'#{receipt_id}')
         sp=conn.execute('SELECT * FROM suppliers WHERE name=? COLLATE NOCASE',(supplier_name,)).fetchone()
         if sp: sid=sp['id']; conn.execute('UPDATE suppliers SET phone=? WHERE id=?',(request.form.get('supplier_phone','').strip(),sid))
@@ -7014,259 +8051,1520 @@ def run_daily_business_reports():
             now=datetime.now(timezone(timedelta(hours=5))); day=now.strftime('%Y-%m-%d'); conn=get_db_connection(); ensure_business_plus_schema(conn); st=conn.execute('SELECT * FROM daily_report_settings WHERE id=1').fetchone(); conn.close()
             if st and st['enabled'] and now.strftime('%H:%M')>=st['send_time'] and sent!=day:
                 conn=get_db_connection(); r=conn.execute("SELECT COALESCE(SUM(total_sum),0) t,COALESCE(SUM(cost_total),0) c,COUNT(*) n FROM orders WHERE substr(date,1,10)=? AND status!='Bekor'",(day,)).fetchone(); e=conn.execute("SELECT COALESCE(SUM(amount),0) e FROM expenses WHERE substr(date,1,10)=?",(day,)).fetchone()['e']; debt=conn.execute('SELECT COALESCE(SUM(debt),0) d FROM shops').fetchone()['d']; conn.close()
-                msg=f"📊 XOJI AKA — KUNLIK HISOBOT\nTushum: {safe_number(r['t']):,.0f} so‘m\nTaxminiy foyda: {safe_number(r['t'])-safe_number(r['c'])-safe_number(e):,.0f} so‘m\nBuyurtmalar: {r['n']} ta\nJami qarz: {safe_number(debt):,.0f} so‘m"
-                bot.send_message(ADMIN_ID,msg); sent=day
+                msg=f"📊 Xoji Aka — KUNLIK HISOBOT\nTushum: {safe_number(r['t']):,.0f} so‘m\nTaxminiy foyda: {safe_number(r['t'])-safe_number(r['c'])-safe_number(e):,.0f} so‘m\nBuyurtmalar: {r['n']} ta\nJami qarz: {safe_number(debt):,.0f} so‘m"
+                bot.send_message(get_tenant_admin_id(),msg); sent=day
         except Exception: app.logger.exception('Kunlik hisobot yuborishda xato')
         time.sleep(30)
 
 
-
-
-@app.route('/telegram-webhook', methods=['POST'])
-def telegram_webhook():
-    secret = os.environ.get('TELEGRAM_WEBHOOK_SECRET', '')
-    received = request.headers.get(
-        'X-Telegram-Bot-Api-Secret-Token', ''
-    )
-
-    if not secret or not hmac.compare_digest(secret, received):
-        return 'Forbidden', 403
-
-    update = types.Update.de_json(
-        request.get_data(as_text=True)
-    )
-    bot.process_new_updates([update])
-    return 'OK', 200
-
-
-
-def database_stamp():
-    result = []
-    for suffix in ('', '-wal'):
+def initialize_xa_sales_storage():
+    """Initialize the single Xoji Aka tenant. Never edit the legacy database."""
+    import fcntl
+    from xoji_migration import copy_legacy_snapshot, verify_snapshot
+    configured = bool(SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY)
+    if bool(SUPABASE_URL) != bool(SUPABASE_SERVICE_ROLE_KEY):
+        raise RuntimeError('Supabase URL va key birga sozlanishi kerak')
+    with open(os.path.join(DATA_DIR,'startup.lock'),'a') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX)
+        if configured and not os.path.isfile(PLATFORM_DB_NAME):
+            _restore_named_database('xoji-aka-clone-v1/platform.db',PLATFORM_DB_NAME)
+        init_web_db()
+        init_platform_db()
+        xa_upgrade_schema()
+        path=tenant_db_path(XOJI_TENANT)
+        c=get_platform_connection()
         try:
-            st = os.stat(DB_NAME + suffix)
-            result.append((st.st_size, st.st_mtime_ns))
-        except FileNotFoundError:
-            result.append(None)
-    return tuple(result)
+            ids=[r['id'] for r in c.execute('SELECT id FROM tenants')]
+            if any(tid!=XOJI_TENANT for tid in ids):
+                raise RuntimeError('Bu katalog Xoji Aka uchun emas; boshqa tenant topildi')
+            existing=XOJI_TENANT in ids
+            if not existing:
+                login=os.environ.get('ADMIN_LOGIN','').strip()
+                password=os.environ.get('ADMIN_PASSWORD','')
+                if not login or len(password)<8:
+                    raise RuntimeError('ADMIN_LOGIN va kamida 8 belgili ADMIN_PASSWORD kiriting')
+            if not os.path.isfile(path):
+                if configured:
+                    _restore_named_database('xoji-aka-clone-v1/tenants/xoji-aka.db',path)
+                if not os.path.isfile(path):
+                    if existing:
+                        raise RuntimeError('Ro‘yxatdagi tenant DB topilmadi; avtomatik bo‘sh baza yaratilmaydi')
+                    legacy=os.environ.get('XOJI_LEGACY_DB','').strip()
+                    if legacy:
+                        copy_legacy_snapshot(legacy,path)
+                    elif os.environ.get('XOJI_ALLOW_EMPTY_DB')=='1':
+                        create_empty_tenant_database(XOJI_TENANT)
+                    else:
+                        raise RuntimeError('XOJI_LEGACY_DB yo‘lini ko‘rsating; eski baza saqlanadi')
+            before_counts=verify_snapshot(path)
+            # Existing rows are retained; only add schema missing in the clone.
+            old_tid=getattr(_bot_context,'tenant_id',None)
+            _bot_context.tenant_id=XOJI_TENANT
+            try:
+                init_web_db()
+                tc=get_db_connection()
+                try: ensure_catalog_weight_column(tc); tc.commit()
+                finally: tc.close()
+            finally: _bot_context.tenant_id=old_tid
+            after_counts=verify_snapshot(path)
+            if any(after_counts.get(t,-1)<n for t,n in before_counts.items()):
+                raise RuntimeError('Migration row count decreased; stop and inspect')
+            if not existing:
+                c.execute("""INSERT INTO tenants(id,name,db_file,admin_login,admin_password_hash,status,plan_name,base_price,included_agents,extra_agent_price,agent_count,created_at,modules,industry,subscription_expires_at)
+                   VALUES(?,?,?,?,?,'active','Ichki',0,100,0,0,?,'*','production','')""",
+                   (XOJI_TENANT,'Xoji Aka',path,login,generate_password_hash(password),datetime.now().isoformat()))
+            c.commit()
+        finally: c.close()
+    # PythonAnywhere: no polling or daemon threads during WSGI import.
+    # Webhook and the protected scheduled endpoint run on incoming HTTP requests.
+
+# Xoji Aka universal platform layer
+XA_MODULES = {'orders':'Buyurtmalar','inventory':'Ombor','clients':'CRM va do‘konlar','agents':'Agentlar','kassa':'Moliya va kassa','reports':'Hisobotlar','catalog':'Katalog','production':'Ishlab chiqarish','delivery':'Yetkazib berish','telegram':'Telegram bot','staff':'Xodimlar'}
+XA_PRESETS = {'distribution':list(XA_MODULES.keys()),'production':list(XA_MODULES.keys()),'custom':[]}
+XA_PRESETS['distribution'].remove('production')
+
+def xa_upgrade_schema():
+    c=get_platform_connection()
+    cols={r['name'] for r in c.execute('PRAGMA table_info(tenants)')}
+    for key,definition in [('modules',"TEXT NOT NULL DEFAULT '*'"),('industry',"TEXT NOT NULL DEFAULT 'custom'"),('phone',"TEXT NOT NULL DEFAULT ''")]:
+        if key not in cols: c.execute('ALTER TABLE tenants ADD COLUMN '+key+' '+definition)
+    c.execute('CREATE TABLE IF NOT EXISTS xa_requests(id INTEGER PRIMARY KEY, kind TEXT, name TEXT, phone TEXT, message TEXT, status TEXT DEFAULT \'new\', created_at TEXT DEFAULT CURRENT_TIMESTAMP)')
+    c.commit(); c.close()
+
+def xa_modules(t):
+    return set(XA_MODULES) if t['modules']=='*' else set(t['modules'].split(',')) & set(XA_MODULES)
+
+def xa_tenant(tid):
+    if tid!=XOJI_TENANT: return None
+    c=get_platform_connection(); t=c.execute('SELECT * FROM tenants WHERE id=?',(tid,)).fetchone(); c.close(); return t
+
+def xa_active(t):
+    return bool(t and t['id']==XOJI_TENANT and t['status']=='active')
+
+XA_LAYOUT='''<!doctype html><html lang="uz"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Xoji Aka — Biznes boshqaruv platformasi</title><style>*{box-sizing:border-box}body{margin:0;background:#eef3f9;color:#14263e;font:16px system-ui,Arial}header{display:flex;justify-content:space-between;align-items:center;padding:20px 6%;background:#10243e;color:white}header a{color:#fff}main{max-width:1120px;margin:auto;padding:24px}section{background:white;border-radius:18px;padding:24px;margin:18px 0;box-shadow:0 6px 24px #14263e12}.hero{background:#10243e;color:white;padding:48px 28px}h1{font-size:clamp(28px,5vw,48px)}a{color:#245b9c}input,textarea,select,button{font:inherit;padding:10px;border:1px solid #ccd5e0;border-radius:8px;margin:5px;max-width:100%}button{background:#173b66;color:white;cursor:pointer}label{display:block}table{width:100%;border-collapse:collapse}td,th{padding:10px;border-bottom:1px solid #ddd;text-align:left}.scroll{overflow:auto}footer{text-align:center;padding:24px}header{background:linear-gradient(120deg,#12243b,#203b58);border-bottom:3px solid #e6b968;gap:16px;flex-wrap:wrap}.xa-brand{display:inline-flex;align-items:center;gap:12px;color:white;text-decoration:none}.xa-mark{display:inline-flex;flex-direction:column;align-items:center;font-size:32px;font-weight:900;line-height:1;letter-spacing:-2px}.xa-mark:after{content:"";width:38px;height:3px;background:#e6b968;margin-top:5px}.xa-word{font-size:13px;letter-spacing:3px;font-weight:700}main{max-width:1320px}section{border:1px solid #dce5ef;box-shadow:0 8px 30px #12243b0b}button{background:#203b58;border-color:#203b58}button:hover{background:#12243b}input:focus,select:focus,textarea:focus{outline:2px solid #b68a43;outline-offset:1px}th{background:#e8eef5;color:#203b58}tr:hover td{background:#f7f9fc}.xa-owner-nav{display:flex;flex-wrap:wrap;gap:10px;margin:18px 0}.xa-owner-nav a{padding:12px 16px;background:#edf2f8;border:1px solid #dce5ef;border-radius:10px;text-decoration:none;color:#203b58;font-weight:650}.xa-owner-nav a:hover{border-color:#b68a43}.xa-owner-intro{padding:22px;border-radius:15px;background:#12243b;color:white;border-bottom:3px solid #e6b968}.xa-owner-intro h1{margin:4px 0;font-size:clamp(24px,4vw,36px)}.xa-owner-intro p{color:#dce5ef}.xa-owner-intro small{color:#e6b968;letter-spacing:2px}.xa-owner-form{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px}.xa-owner-form input{width:100%;margin:0}.xa-owner-form button{margin:0}.scroll{overflow-x:auto}@media(max-width:650px){main{padding:12px}section{padding:16px}header{padding:14px}table{min-width:620px}.xa-owner-nav a{flex:1 1 140px}.xa-owner-form{grid-template-columns:1fr}}</style><header><a class="xa-brand" href="/"><span class="xa-mark">XA</span><span class="xa-word">XOJI AKA</span></a><a href="/xa-sales/login">Super Admin</a></header><main>'''
+def xa_page(body, **kw):
+    return render_template_string(XA_LAYOUT+body+'</main><footer>Xoji Aka · Biznes boshqaruv platformasi</footer></html>',**kw)
+
+@app.route('/registration',methods=['POST'])
+def xa_registration():
+    return 'Ichki tizim — ro‘yxatdan o‘tish yopiq',403
+    name=request.form.get('name','').strip()[:150]; phone=request.form.get('phone','').strip()[:50]; message=request.form.get('message','').strip()[:1000]
+    if not name or not phone: return 'Nom va telefon majburiy',400
+    c=get_platform_connection(); c.execute('INSERT INTO xa_requests(kind,name,phone,message) VALUES(?,?,?,?)',('support' if request.form.get('kind')=='support' else 'registration',name,phone,message)); c.commit(); c.close()
+    return xa_page('<section><h2>Arizangiz qabul qilindi</h2><a href="/workspace#tab-dashboard">Bosh sahifa</a></section>')
 
 
-_last_backup_stamp = None
-_last_backup_attempt = 0
+def xa_content_schema(c):
+    c.execute("CREATE TABLE IF NOT EXISTS xa_content_items(id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL DEFAULT '', url TEXT NOT NULL DEFAULT '', visible INTEGER NOT NULL DEFAULT 1)")
+
+@app.route('/xa-sales/content',methods=['GET','POST'])
+def xa_content():
+    if not session.get('xa_owner'): return redirect('/xa-sales/login')
+    c=get_platform_connection(); xa_content_schema(c)
+    if request.method=='POST':
+        action=request.form.get('action'); ident=request.form.get('id','')
+        if action=='delete': c.execute('DELETE FROM xa_content_items WHERE id=?',(ident,))
+        elif action=='save':
+            kind=request.form.get('kind'); title=request.form.get('title','').strip()[:200]; body=request.form.get('body','')[:5000]; url=request.form.get('url','').strip()[:1000]; visible=int(bool(request.form.get('visible')))
+            if kind not in ('video','news') or not title or (url and not url.startswith('https://')) or (kind=='video' and not url): c.close(); return 'Nom va HTTPS manzilini tekshiring',400
+            if ident: c.execute('UPDATE xa_content_items SET kind=?,title=?,body=?,url=?,visible=? WHERE id=?',(kind,title,body,url,visible,ident))
+            else: c.execute('INSERT INTO xa_content_items(kind,title,body,url,visible) VALUES(?,?,?,?,?)',(kind,title,body,url,visible))
+        elif action=='settings':
+            for k in ('call_phone','call_telegram','call_hours','site_slogan','site_logo'):
+                v=request.form.get(k,'')[:500]
+                if k=='site_logo' and v and not v.startswith('https://'): c.close(); return 'Logo HTTPS manzili kerak',400
+                c.execute('INSERT INTO platform_settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',(k,v))
+        c.commit(); c.close(); return redirect('/xa-sales/content')
+    rows=c.execute('SELECT * FROM xa_content_items ORDER BY id DESC').fetchall(); settings=dict((r['key'],r['value']) for r in c.execute('SELECT key,value FROM platform_settings')); c.commit(); c.close()
+    return xa_page('''<a href="/xa-sales">← Boshqaruv</a><section><h2>Video va yangilik qo‘shish</h2>{% for r in [none]+rows %}<form method="post"><input type="hidden" name="action" value="save"><input type="hidden" name="id" value="{{r.id if r else ''}}"><label>Tur<select name="kind"><option value="video" {% if r and r.kind=='video' %}selected{% endif %}>Video</option><option value="news" {% if r and r.kind=='news' %}selected{% endif %}>Yangilik</option></select></label><label>Nom<input name="title" value="{{r.title if r else ''}}" required></label><label>Video yoki rasm HTTPS manzili<input name="url" value="{{r.url if r else ''}}"></label><label>Izoh<textarea name="body">{{r.body if r else ''}}</textarea></label><label><input type="checkbox" name="visible" {% if not r or r.visible %}checked{% endif %}> Bosh sahifada ko‘rsatish</label><button>Saqlash</button></form>{% if r %}<form method="post"><input type="hidden" name="action" value="delete"><input type="hidden" name="id" value="{{r.id}}"><button>O‘chirish</button></form>{% endif %}<hr>{% endfor %}</section><section><h2>Call markaz va brending</h2><form method="post"><input type="hidden" name="action" value="settings">{% for k,v in [('call_phone','Telefon'),('call_telegram','Telegram'),('call_hours','Ish vaqti'),('site_slogan','Slogan'),('site_logo','Logo HTTPS manzili')] %}<label>{{v}}<input name="{{k}}" value="{{settings.get(k,'')}}"></label>{% endfor %}<button>Saqlash</button></form></section>''',rows=rows,settings=settings)
+
+def xa_home():
+    return redirect('/xoji-aka/')
+
+@app.route('/<slug>/',methods=['GET','POST'])
+def xa_company(slug):
+    t=xa_tenant(slug)
+    if not t: return 'Kompaniya topilmadi',404
+    if request.method=='POST':
+        if t['status']=='blocked' or request.form.get('username')!=t['admin_login'] or not check_password_hash(t['admin_password_hash'],request.form.get('password','')): return 'Login yoki parol xato yoki kompaniya bloklangan',401
+        session.clear(); session.permanent=True; session.update(logged_in=True,tenant_id=slug,username=t['admin_login'],role='admin'); return redirect('/workspace#tab-dashboard')
+    if session.get('logged_in') and session.get('tenant_id')==slug:
+        return redirect('/workspace#tab-dashboard')
+    return xa_page('<section style="max-width:460px;margin:40px auto"><h2>{{name}} — boshqaruv paneli</h2><form method="post"><label>Login<input name="username" required></label><label>Parol<input name="password" type="password" required></label><button>Kirish</button></form></section>',name=t['name'])
+
+@app.route('/xa-sales/manage',methods=['GET','POST'])
+def xa_manage():
+    if request.method=='POST': return 'Ichki Xoji Aka tizimi: tarif va korxona boshqaruvi o‘chirilgan',403
+    if not session.get('xa_owner'): return redirect('/xa-sales/login')
+    c=get_platform_connection()
+    if request.method=='POST':
+        action=request.form.get('action')
+        if action=='company':
+            tid=request.form.get('tenant_id'); industry=request.form.get('industry','custom'); mods=','.join(k for k in XA_MODULES if k in request.form.getlist('modules'))
+            try:
+                nums=[int(request.form.get(k,'')) for k in ('base_price','included_agents','extra_agent_price','agent_count','grace_days')]
+                if any(n<0 or n>1000000000 for n in nums): raise ValueError()
+            except ValueError: c.close(); return 'Tarif qiymatlari noto‘g‘ri',400
+            status=request.form.get('status');
+            if status not in ('active','pending_payment','blocked'): c.close(); return 'Holat noto‘g‘ri',400
+            c.execute('UPDATE tenants SET modules=?,industry=?,phone=?,base_price=?,included_agents=?,extra_agent_price=?,agent_count=?,grace_days=?,status=? WHERE id=?',(mods,industry,request.form.get('phone','')[:50],*nums,status,tid))
+        elif action=='site':
+            for k in ('news','video','call_phone','base_price','included_agents','extra_agent_price','grace_days'):
+                v=request.form.get(k,'')[:5000]
+                if k in ('base_price','included_agents','extra_agent_price','grace_days') and (not v.isdigit() or int(v)>1000000000): c.close(); return 'Tarif noto‘g‘ri',400
+                c.execute('INSERT INTO platform_settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',(k,v))
+        elif action=='request': c.execute("UPDATE xa_requests SET status='done' WHERE id=?",(request.form.get('id'),))
+        c.commit(); c.close(); return redirect('/xa-sales/manage')
+    tenants=c.execute('SELECT * FROM tenants ORDER BY name').fetchall(); requests=c.execute('SELECT * FROM xa_requests ORDER BY id DESC').fetchall(); settings={r['key']:r['value'] for r in c.execute('SELECT * FROM platform_settings')}; c.close()
+    return xa_page('''<a href="/xa-sales">← Boshqaruv markazi</a><section><h2>Kompaniyalar va modullar</h2>{% for t in tenants %}<details><summary>{{t.name}} — {{t.status}}</summary><form method="post"><input type="hidden" name="action" value="company"><input type="hidden" name="tenant_id" value="{{t.id}}"><p><a href="/{{t.id}}/">Shaxsiy manzil: /{{t.id}}/</a></p><label>Yo‘nalish<select name="industry">{% for k,v in [('distribution','Distribyutorlik'),('production','Ishlab chiqarish'),('custom','Individual')] %}<option value="{{k}}" {% if t.industry==k %}selected{% endif %}>{{v}}</option>{% endfor %}</select></label>{% for k,v in modules.items() %}<label><input type="checkbox" name="modules" value="{{k}}" {% if k in enabled[t.id] %}checked{% endif %}>{{v}}</label>{% endfor %}{% for k,v in fields %}<label>{{v}}<input type="number" min="0" name="{{k}}" value="{{t[k]}}" required></label>{% endfor %}<label>Telefon<input name="phone" value="{{t.phone}}"></label><label>Holat<select name="status">{% for x in ['active','pending_payment','blocked'] %}<option {% if t.status==x %}selected{% endif %}>{{x}}</option>{% endfor %}</select></label><button>Saqlash</button></form></details>{% else %}<p>Hali kompaniya yo‘q.</p>{% endfor %}</section><section><h2>Sayt va standart tariflar</h2><form method="post"><input type="hidden" name="action" value="site"><label>Yangiliklar<textarea name="news">{{settings.get('news','')}}</textarea></label><label>Video HTTPS manzili<input name="video" value="{{settings.get('video','')}}"></label><label>Call markaz<input name="call_phone" value="{{settings.get('call_phone','')}}"></label>{% for k,v in fields if k!='agent_count' %}<label>{{v}}<input name="{{k}}" type="number" min="0" value="{{settings.get(k,'0')}}" required></label>{% endfor %}<button>Saqlash</button></form></section><section><h2>Registratsiya va murojaatlar</h2>{% for r in requests %}<p>{{r.kind}} · {{r.name}} · {{r.phone}} · {{r.message}} · {{r.status}}</p><form method="post"><input type="hidden" name="action" value="request"><input type="hidden" name="id" value="{{r.id}}"><button>Ko‘rib chiqildi</button></form>{% endfor %}</section>''',tenants=tenants,requests=requests,settings=settings,modules=XA_MODULES,enabled={t['id']:xa_modules(t) for t in tenants},fields=[('base_price','Oylik tarif'),('included_agents','Tarifdagi agentlar'),('extra_agent_price','Qo‘shimcha agent narxi'),('agent_count','Agentlar soni'),('grace_days','Imtiyozli kunlar')])
+
+# Preserve the existing dashboard endpoint for old links and form redirects.
+app.add_url_rule('/',endpoint='xa_public_home',view_func=xa_home)
+@app.before_request
+def xa_universal_guard():
+    if request.endpoint in ('xoji_telegram_webhook','xoji_scheduled_tasks'): return None
+    if request.endpoint in ('xa_shop_catalog','xa_market_login','xa_market_home','xa_delivery_login','xa_delivery_data','xa_delivery_done','xa_delivery_version','xa_product_public'): return None
+    if request.endpoint in ('xa_registration','xa_company','xa_manage','xa_content'): return None
+    if request.endpoint=='xa_public_home':
+        return None
+    if request.endpoint=='public_catalog':
+        tid=request.args.get('tenant') or session.get('tenant_id'); t=xa_tenant(tid) if tid else None
+        if not xa_active(t) or 'catalog' not in xa_modules(t): return 'Katalog mavjud emas',404
+    if request.endpoint in ('agent_webapp','staff_webapp','agent_catalog_webapp'):
+        tid=request.args.get('tenant'); t=xa_tenant(tid) if tid else None
+        if not xa_active(t) or 'telegram' not in xa_modules(t): return 'Obuna yoki bot faol emas',403
+    if not session.get('logged_in') or not session.get('tenant_id') or session.get('xa_owner'): return None
+    t=xa_tenant(session['tenant_id'])
+    if not t: session.clear(); return redirect('/')
+    if request.endpoint in ('index','logout','tenant_subscription','xa_sales_login','login','static','healthz'): return None
+    if not xa_active(t): return redirect('/workspace#tab-subscription')
+    mods=xa_modules(t); path=request.path
+    rules={'orders':('add_order','update_order','update_status','print_nakladnoy','nakladnoy_print','bulk_order_payments'),'inventory':('add_stock','update_product','adjust_stock_web','import_products_excel','stock_receipt','supplier/','business_plus/barcode','business_plus/batch','business_plus/scan'),'clients':('add_shop','update_shop','import_shops_excel','shop_turnover','admin_mark_visit','pay_debt','pay_debt_bulk'),'agents':('add_agent_web','approve_agent','delete_agent','update_agent','agent_app'),'kassa':('add_income','add_expense','edit_income','edit_expense','delete_income','delete_expense','add_advance','business_plus/credit'),'catalog':('catalog','agent_catalog'),'production':('business_plus/raw_material','business_plus/recipe','business_plus/production'),'delivery':('business_plus/route',),'telegram':('telegram-bot',),'staff':('attendance','staff_payment','staff_app'),'reports':('export_excel','rahbar_mobile','global_search','audit_history','business_plus/report_settings','business_plus/assistant')}
+    for m,prefixes in rules.items():
+        if any(path.startswith('/'+x) for x in prefixes) and m not in mods: return 'Bu modul biriktirilmagan',403
+    if path=='/business_plus':
+        m={'finance':'kassa','agents':'agents','shops':'clients','warehouse':'inventory','production':'production','delivery':'delivery'}.get(request.args.get('section','finance'),'kassa')
+        if m not in mods: return 'Bu modul biriktirilmagan',403
+    return None
+
+@app.context_processor
+def xa_module_context():
+    t=xa_tenant(session['tenant_id']) if session.get('tenant_id') else None
+    return {'xa_enabled':set(XA_MODULES) if not t or session.get('xa_owner') else xa_modules(t), 'xa_inline_csrf': xa_pro_token() if session.get('logged_in') else '', 'xa_company_name': t['name'] if t else 'Xoji Aka', 'xa_billing':tenant_subscription(embedded=True) if t and request.endpoint=='index' and request.method=='GET' and (session.get('xa_owner') or xa_active(t)) else ''}
 
 
 @app.after_request
-def backup_after_operation(response):
-    global _last_backup_stamp
+def xa_style_legacy_pages(response):
+    if request.endpoint in {'xa_sales_login','xa_sales_dashboard','xa_sales_payment_settings','xa_sales_payments','tenant_subscription','login'} and response.status_code == 200 and response.mimetype == 'text/html':
+        body=response.get_data(as_text=True)
+        if '<html' not in body.lower() and '<!doctype' not in body.lower():
+            response.set_data(render_template_string(XA_LAYOUT+'<section><div class="scroll">{{body|safe}}</div></section></main><footer>Xoji Aka · Universal V6</footer></html>',body=body))
+    response.headers['X-XA-Version']='universal-v8'
+    response.headers['X-Content-Type-Options']='nosniff'
+    response.headers['Referrer-Policy']='same-origin'
+    return response
 
+@app.after_request
+def xa_workspace_navigation(response):
+    if session.get('logged_in') and session.get('tenant_id') and response.status_code in (301,302,303,307,308):
+        location=response.headers.get('Location','')
+        if location=='/' or location.startswith(('/#','/?')):
+            response.headers['Location']='/workspace'+location[1:]
+    return response
+
+@app.route('/xa-sales/system')
+def xa_v8_system():
+    if not session.get('xa_owner'): return redirect(url_for('xa_sales_login'))
+    with get_platform_connection() as c: tenants=c.execute('SELECT id,name FROM tenants').fetchall()
+    rows=[]
+    for t in tenants:
+        try:
+            with _v8_queue_conn(t['id']) as c:
+                counts=c.execute("SELECT COUNT(*) n, COALESCE(SUM(attempts>0),0) errors FROM xa_notify_queue WHERE status='pending'").fetchone()
+            rows.append((t['name'], 'Mavjud', counts['n'], counts['errors'], 'Faol' if t['id'] in _tenant_bots else 'Tekshiring'))
+        except Exception: rows.append((t['name'],'XATO','—','—','Tekshiring'))
+    return render_template_string(XA_LAYOUT+"""<section><h2>Tizim nazorati · V8</h2><p>Server: {{health.startup}} | Bulut backup: {{health.backup}} | Oxirgi muvaffaqiyat: {{health.backup_at}}</p><p>Korxonalar: {{rows|length}}</p><table><tr><th>Korxona</th><th>Baza</th><th>Kutilayotgan xabar</th><th>Xatoli xabar</th><th>Bot</th></tr>{% for r in rows %}<tr>{% for v in r %}<td>{{v}}</td>{% endfor %}</tr>{% endfor %}</table><a href='/xa-sales'>Orqaga</a></section></main></html>""",health=_v8_health,rows=rows)
+
+
+# Inserted before startup; no changes to existing backup configuration.
+from flask import jsonify
+from itsdangerous import URLSafeTimedSerializer, BadSignature
+import math
+
+def apk_db(tid):
+    c=sqlite3.connect(tenant_db_path(tid),timeout=30); c.row_factory=sqlite3.Row
+    warehouse_audit_connection(c)
+    c.execute('CREATE TABLE IF NOT EXISTS apk_accounts(agent_id INTEGER PRIMARY KEY, login TEXT UNIQUE NOT NULL, pw TEXT NOT NULL)')
+    c.execute('CREATE TABLE IF NOT EXISTS apk_orders(agent_id INTEGER, uid TEXT, order_id INTEGER, PRIMARY KEY(agent_id,uid))')
+    if 'can_add_shop' not in {r[1] for r in c.execute('PRAGMA table_info(users)')}:
+        c.execute('ALTER TABLE users ADD COLUMN can_add_shop INTEGER NOT NULL DEFAULT 0')
+    c.commit(); return c
+
+def apk_signer(): return URLSafeTimedSerializer(app.secret_key,salt='xa-apk-v1')
+
+def apk_allowed(t): return xa_active(t) and {'agents','orders','clients','inventory'}.issubset(xa_modules(t))
+
+@app.context_processor
+def apk_panel_context():
+    if request.endpoint != 'index' or not session.get('logged_in') or session.get('role') != 'admin':
+        return {'apk_panel': None}
+    tid = session.get('tenant_id')
+    if not tid or not apk_allowed(xa_tenant(tid)):
+        return {'apk_panel': None}
+    c = apk_db(tid)
     try:
-        current = database_stamp()
+        agents = c.execute("SELECT u.tg_id,u.name,u.territory,a.login FROM users u LEFT JOIN apk_accounts a ON a.agent_id=u.tg_id WHERE lower(u.role)='agent' ORDER BY u.name").fetchall()
+    finally:
+        c.close()
+    return {'apk_panel': dict(tid=tid, agents=agents, csrf=session.setdefault('apk_csrf',uuid.uuid4().hex), message=session.pop('apk_message',''))}
 
-        if current != _last_backup_stamp:
-            _last_backup_stamp = current
-            create_database_backup()
+@app.route('/apk/accounts',methods=['GET','POST'])
+def apk_accounts():
+    tid=session.get('tenant_id'); t=xa_tenant(tid) if tid else None
+    if not session.get('logged_in') or session.get('role')!='admin' or not apk_allowed(t): return 'Ruxsat yo‘q',403
+    if request.method=='GET': return redirect('/workspace#tab-agents')
+    csrf=session.setdefault('apk_csrf',uuid.uuid4().hex)
+    if not hmac.compare_digest(csrf,request.form.get('csrf','')): return 'CSRF',403
+    aid=request.form.get('agent'); login=request.form.get('login','').strip(); pw=request.form.get('password','')
+    c=apk_db(tid)
+    try:
+        with c:
+            u=c.execute('SELECT role FROM users WHERE tg_id=?',(aid,)).fetchone()
+            if not u or u['role'].lower()!='agent':
+                message='Agent topilmadi'
+            elif request.form.get('action')=='block':
+                c.execute('DELETE FROM apk_accounts WHERE agent_id=?',(aid,))
+                message='APK hisobi bloklandi'
+            elif not login or len(login)>100 or len(pw)<8 or len(pw)>256:
+                message='Login va 8–256 belgili parol kiriting'
+            else:
+                try:
+                    c.execute('INSERT INTO apk_accounts VALUES(?,?,?) ON CONFLICT(agent_id) DO UPDATE SET login=excluded.login,pw=excluded.pw',(aid,login,generate_password_hash(pw)))
+                    message='APK hisobi saqlandi'
+                except sqlite3.IntegrityError:
+                    message='Bu login band'
+    finally:
+        c.close()
+    session['apk_message']=message
+    return redirect('/workspace#tab-agents')
 
-    except Exception:
-        app.logger.exception("DB zaxirasini tekshirishda xato")
+@app.post('/apk/api/login')
+def apk_login():
+    d=request.get_json(silent=True) or {}; tid=XOJI_TENANT; t=xa_tenant(tid)
+    if not apk_allowed(t): return jsonify(error='Korxona yoki obuna faol emas'),403
+    with apk_db(tid) as c:
+        u=c.execute("SELECT a.*,u.role FROM apk_accounts a JOIN users u ON u.tg_id=a.agent_id WHERE a.login=?",(str(d.get('login','')),)).fetchone()
+        if not u or u['role'].lower()!='agent' or not check_password_hash(u['pw'],str(d.get('password',''))): return jsonify(error='Login yoki parol xato'),401
+        return jsonify(token=apk_signer().dumps([tid,u['agent_id'],hashlib.sha256(u['pw'].encode()).hexdigest()]))
 
+def apk_auth():
+    try:
+        tid,aid,v=apk_signer().loads(request.headers.get('Authorization','').removeprefix('Bearer '),max_age=86400*7)
+        if not apk_allowed(xa_tenant(tid)): return None
+        with apk_db(tid) as c:
+            if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='xa_agent_id_alias'").fetchone():
+                alias=c.execute('SELECT new_id FROM xa_agent_id_alias WHERE old_id=?',(aid,)).fetchone()
+                if alias: aid=alias['new_id']
+            u=c.execute('SELECT u.*,a.pw FROM users u JOIN apk_accounts a ON a.agent_id=u.tg_id WHERE u.tg_id=?',(aid,)).fetchone()
+            if u and u['role'].lower()=='agent' and hmac.compare_digest(v,hashlib.sha256(u['pw'].encode()).hexdigest()): return tid,u
+    except (BadSignature,ValueError,TypeError): pass
+    return None
+
+@app.get('/apk/api/data')
+def apk_data():
+    auth=apk_auth()
+    if not auth: return jsonify(error='Qayta kiring'),401
+    tid,u=auth
+    with apk_db(tid) as c:
+        from zoneinfo import ZoneInfo
+        today=datetime.now(ZoneInfo('Asia/Tashkent')).date().isoformat()
+        month=today[:7]
+        shops=[dict(r) for r in c.execute("SELECT id,name,phone,debt,region,landmark,visit_days,last_visit FROM shops WHERE xa_active_flag=1 AND (?='' OR COALESCE(territory,'') IN ('',?)) ORDER BY name",(u['territory'] or '',u['territory'] or ''))]
+        products=[dict(r) for r in c.execute('SELECT id,name,category,stock,optom_price,chakana_price FROM products WHERE xa_active_flag=1 ORDER BY category,name')]
+        products=[p for p in products if xa_category_allowed(c,u['tg_id'],p['category'])]
+        xa_promo_init(c)
+        promos={r['product_id']:dict(r) for r in c.execute('SELECT * FROM xa_promos WHERE start_day<=? AND end_day>=?',(today,today))}
+        for p in products: p['promo']=promos.get(p['id'])
+        images={}
+        for row in c.execute("SELECT product_id,image_filename FROM catalog_items WHERE active=1 AND product_id IS NOT NULL ORDER BY id"):
+            url=row['image_filename'] or ''
+            if url.startswith('https://'):
+                images.setdefault(row['product_id'],url)
+        for product in products:
+            product['image_url']=xa_catalog_image_url(images.get(product['id'],''))
+        names={x['name'] for x in shops}
+        orders=[dict(r) for r in c.execute("SELECT id,shop_name,total_sum,status,date,items_text FROM orders WHERE agent_name=? AND date>=? ORDER BY id DESC",(u['name'],month+'-01'))]
+        visits=[dict(r) for r in c.execute("SELECT shop_id,visit_date FROM shop_visits WHERE agent_name=? AND visit_date>=?",(u['name'],today))]
+        day=['dushanba','seshanba','chorshanba','payshanba','juma','shanba','yakshanba'][datetime.fromisoformat(today).weekday()]
+        visited={r['shop_id'] for r in visits if r['visit_date'][:10]==today}
+        for sh in shops:
+            sh['planned_today']=day in [normalize_visit_day(x) for x in re.split(r'[,;|/]+',sh['visit_days'] or '')]
+            sh['visited_today']=sh['id'] in visited
+        daily=[r for r in orders if r['date'][:10]==today and r['status'] not in ('Bekor qilindi','Bekor')]
+        ordered={r['shop_name'] for r in daily}
+        for sh in shops:
+            sh['ordered_today']=sh['name'] in ordered
+            sh['visited_today']=sh['visited_today'] or sh['ordered_today']
+        active={r['shop_name'] for r in orders if r['status'] not in ('Bekor qilindi','Bekor')}
+        xa_control_schema(c)
+        return jsonify(gps_enabled=bool(c.execute('SELECT enabled FROM xa_control_settings WHERE id=1').fetchone()[0]),agent=u['name'],company_name=xa_tenant(tid)['name'],can_add_shop=bool(u['can_add_shop']),salary=apk_shared_salary(c,u['name']),shops=shops,products=products,orders=orders,stats=dict(today=today,sales=sum(safe_number(r['total_sum']) for r in daily),count=len(daily),akb=len(active),okb=len(shops),planned=sum(x['planned_today'] for x in shops),visited=sum(x['planned_today'] and x['visited_today'] for x in shops)))
+
+
+@app.post('/apk/api/shop')
+def apk_add_shop():
+    auth=apk_auth()
+    if not auth: return jsonify(error='Qayta kiring'),401
+    tid,u=auth; d=request.get_json(silent=True) or {}
+    name=str(d.get('name','')).strip()
+    if not name or len(name)>200: return jsonify(error='Do‘kon nomi noto‘g‘ri'),400
+    c=apk_db(tid)
+    try:
+        c.execute('BEGIN IMMEDIATE')
+        current=c.execute('SELECT can_add_shop,territory FROM users WHERE tg_id=?',(u['tg_id'],)).fetchone()
+        if not current or not current['can_add_shop']: return jsonify(error='Do‘kon qo‘shish huquqi yo‘q'),403
+        sid=c.execute('INSERT INTO shops(name,phone,region,landmark,visit_days,territory) VALUES(?,?,?,?,?,?)',(name,str(d.get('phone',''))[:100],str(d.get('region',''))[:200],str(d.get('landmark',''))[:200],str(d.get('visit_days',''))[:200],current['territory'] or '')).lastrowid
+        c.commit(); return jsonify(shop_id=sid)
+    except sqlite3.IntegrityError: return jsonify(error='Bu do‘kon nomi mavjud'),409
+    finally: c.close()
+
+@app.post('/apk/api/visit')
+def apk_visit():
+    auth=apk_auth()
+    if not auth: return jsonify(error='Qayta kiring'),401
+    tid,u=auth; d=request.get_json(silent=True) or {}
+    from zoneinfo import ZoneInfo
+    now=datetime.now(ZoneInfo('Asia/Tashkent'))
+    try:
+        sid=int(d['shop']); day=datetime.strptime(d['day'],'%Y-%m-%d').date()
+        if day>now.date(): raise ValueError()
+    except (ValueError,TypeError,KeyError): return jsonify(error='Tashrif xato'),400
+    c=apk_db(tid)
+    try:
+        xa_control_schema(c)
+        c.execute('BEGIN IMMEDIATE')
+        sh=c.execute('SELECT * FROM shops WHERE id=?',(sid,)).fetchone()
+        if not sh or not sh['xa_active_flag'] or (u['territory'] and sh['territory'] and u['territory']!=sh['territory']): return jsonify(error='Do‘kon ruxsat etilmagan'),403
+        stamp=day.isoformat()+' '+now.strftime('%H:%M'); nxt=(day+timedelta(days=7)).isoformat()
+        if not c.execute('SELECT 1 FROM shop_visits WHERE shop_id=? AND agent_name=? AND substr(visit_date,1,10)=?',(sid,u['name'],day.isoformat())).fetchone():
+            c.execute('INSERT INTO shop_visits(shop_id,shop_name,agent_name,visit_date,next_visit_date,source) VALUES(?,?,?,?,?,?)',(sid,sh['name'],u['name'],stamp,nxt,'APK'))
+            c.execute("UPDATE shops SET last_visit=?,next_visit_date=? WHERE id=? AND COALESCE(last_visit,'')<=?",(stamp,nxt,sid,stamp))
+        xa_record_gps(c,u,sh,d,day.isoformat())
+        c.commit(); return jsonify(ok=True)
+    finally: c.close()
+
+@app.post('/apk/api/order')
+def apk_order():
+    auth=apk_auth()
+    if not auth: return jsonify(error='Qayta kiring'),401
+    tid,u=auth; d=request.get_json(silent=True) or {}
+    try:
+        uid=str(uuid.UUID(d['uid'])); shop_id=int(d['shop']); quantities={}
+        for i in d['items']:
+            pid=int(i['id']); q=float(i['qty']); assert math.isfinite(q) and 0<q<=1000000
+            quantities[pid]=quantities.get(pid,0)+q
+        assert quantities and len(quantities)<=500 and all(q<=1000000 for q in quantities.values())
+    except (KeyError,TypeError,ValueError,AssertionError): return jsonify(error='Buyurtma xato'),400
+    c=apk_db(tid)
+    try:
+        c.execute('BEGIN IMMEDIATE')
+        old=c.execute('SELECT order_id FROM apk_orders WHERE agent_id=? AND uid=?',(u['tg_id'],uid)).fetchone()
+        if old: return jsonify(order_id=old[0])
+        shop=c.execute('SELECT * FROM shops WHERE id=?',(shop_id,)).fetchone()
+        if not shop or not shop['xa_active_flag'] or (u['territory'] and shop['territory'] and u['territory']!=shop['territory']): return jsonify(error='Do‘kon ruxsat etilmagan'),403
+        items=[]; total=cost=discount=0; lines=[]
+        for pid,q in quantities.items():
+            p=c.execute('SELECT * FROM products WHERE id=?',(pid,)).fetchone()
+            if not p or not p['xa_active_flag'] or p['stock']<q: return jsonify(error='Yetmaydi: '+(p['name'] if p else str(pid))),409
+            if not xa_category_allowed(c,u['tg_id'],p['category']): return jsonify(error='Kategoriya ruxsat etilmagan'),409
+            price=p['optom_price']; discount+=xa_promo_discount(c,pid,q,price); total+=price*q; cost+=safe_number(p['cost_price'])*q
+            items.append(dict(name=p['name'],qty=q,price=price)); lines.append(f"{p['name']} - {q}x = {price*q:,.0f} so'm")
+            c.execute('UPDATE products SET stock=stock-? WHERE id=?',(q,pid)); record_stock_movement(c,p['name'],-q,'Buyurtma','APK')
+        total=round(total-discount,2)
+        if 'credit_limit' in shop.keys() and safe_number(shop['credit_limit'])>0 and shop_credit_used(c,shop['name'])+total>safe_number(shop['credit_limit']): return jsonify(error='Kredit limiti oshdi'),409
+        now=datetime.now(); stamp=now.strftime('%Y-%m-%d %H:%M'); nxt=(now+timedelta(days=7)).strftime('%Y-%m-%d')
+        oid=c.execute("INSERT INTO orders(shop_name,agent_name,total_sum,items_text,status,date,price_type,discount,comment,cost_total) VALUES(?,?,?,?,'Yangi',?,'optom',?,'APK',?)",(shop['name'],u['name'],total,'\n'.join(lines),stamp,discount,cost)).lastrowid
+        c.execute('INSERT INTO apk_orders VALUES(?,?,?)',(u['tg_id'],uid,oid)); c.execute('UPDATE shops SET last_visit=?,next_visit_date=? WHERE id=?',(stamp,nxt,shop_id)); c.execute('INSERT INTO shop_visits(shop_id,shop_name,agent_name,visit_date,next_visit_date,source) SELECT ?,?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM shop_visits WHERE shop_id=? AND agent_name=? AND substr(visit_date,1,10)=?)',(shop_id,shop['name'],u['name'],stamp,nxt,'order',shop_id,u['name'],stamp[:10]))
+        import json
+        c.execute("CREATE TABLE IF NOT EXISTS xa_notify_queue (id INTEGER PRIMARY KEY, order_id INTEGER, payload TEXT NOT NULL, target INTEGER NOT NULL DEFAULT 0, part TEXT NOT NULL, status TEXT DEFAULT 'pending', attempts INTEGER DEFAULT 0, next_at REAL DEFAULT 0, error TEXT DEFAULT '', UNIQUE(order_id,target,part))")
+        payload=dict(order_id=oid,shop_name=shop['name'],agent_name=u['name'],date_str=stamp,price_type='optom',items=items,comment='APK',total=total,discount=discount,shop_info=dict(phone=shop['phone'],landmark=shop['landmark']))
+        c.execute("INSERT OR IGNORE INTO xa_notify_queue(order_id,payload,part) VALUES(?,?,'setup')",(oid,json.dumps(payload,ensure_ascii=False))); c.commit(); return jsonify(order_id=oid)
+    finally: c.close()
+
+# XA Excel and warehouse extension
+from openpyxl import load_workbook
+from flask import abort
+import math
+
+XA_IMPORTS = {
+ 'agents':('Agentlar','users','tg_id',('tg_id','name','phone','territory'),'agents'),
+ 'shops':('Do‘konlar','shops','name',('name','phone','region','landmark','territory'),'clients'),
+ 'visits':('Tashrif kunlari','shops','name',('name','visit_days'),'clients'),
+ 'catalog':('Mahsulotlar','products','name',('name','category','barcode','cost_price','optom_price','chakana_price','stock','agent_percent'),'inventory'),
+ 'catalog_cards':('Katalog','catalog_items','name',('name','category','barcode','cost_price','optom_price','chakana_price','stock','agent_percent','weight','description','image_filename'),'catalog'),
+ 'prices':('Narxlar','products','name',('name','cost_price','optom_price','chakana_price'),'inventory'),
+ 'stock':('Ombor qoldig‘i','products','name',('name','stock'),'inventory'),
+ 'debt':('Do‘kon qarzi','shops','name',('name','debt'),'clients'),
+ 'suppliers':('Yetkazib beruvchilar','suppliers','name',('name','phone','note'),'inventory'),
+ 'raw':('Xomashyo','raw_materials','name',('name','unit','stock','avg_cost'),'production'),
+}
+XA_NUMERIC={'stock','debt','cost_price','optom_price','chakana_price','avg_cost','sort_order','tg_id','agent_percent'}
+def xa_pro_access(module):
+    if not session.get('logged_in') or not session.get('tenant_id') or session.get('role') not in ('admin','platform_owner'): abort(403)
+    t=xa_tenant(session['tenant_id'])
+    if not xa_active(t) or module not in xa_modules(t): abort(403)
+
+def xa_pro_token():
+    if not session.get('xa_pro_csrf'): session['xa_pro_csrf']=uuid.uuid4().hex
+    return session['xa_pro_csrf']
+
+def xa_pro_post():
+    if not hmac.compare_digest(str(session.get('xa_pro_csrf','')),str(request.form.get('csrf',''))) or not session.get('xa_pro_csrf'): abort(403)
+
+def xa_pro_book(name, sheets):
+    w=Workbook(); w.remove(w.active)
+    for title,cols,rows in sheets:
+        sh=w.create_sheet(title); sh.append(list(cols)); sh.freeze_panes='A2'
+        for row in rows:
+            sh.append(list(row))
+            for cell in sh[sh.max_row]:
+                if isinstance(cell.value,str): cell.data_type='s'
+        sh.auto_filter.ref=sh.dimensions
+        for cell in sh[1]:
+            cell.font=Font(bold=True,color='FFFFFF'); cell.fill=PatternFill('solid',fgColor='2563EB')
+            sh.column_dimensions[cell.column_letter].width=max(18,len(str(cell.value))+4)
+    b=io.BytesIO(); w.save(b); b.seek(0)
+    return send_file(b,download_name=name+'.xlsx',as_attachment=True,mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+
+@app.route('/excel-center')
+def xa_excel_center():
+    xa_pro_access(next(iter(xa_modules(xa_tenant(session.get('tenant_id')))),'')) if session.get('tenant_id') else abort(403)
+    mods=xa_modules(xa_tenant(session['tenant_id']))
+    return xa_page('''<a href="/workspace">← Bosh panel</a><section><h2>Excel markazi</h2><p>Bo‘limni tanlang. Namuna, eksport va tekshiruvli import.</p><div class="xa-owner-nav">{% for k,n in sections %}<a href="/excel-center/{{k}}">{{n}}</a>{% endfor %}</div></section>''',sections=[(k,v[0]) for k,v in XA_IMPORTS.items() if v[4] in mods])
+
+def xa_import_catalog_card(conn, vals):
+    name=vals['name']
+    product=conn.execute('SELECT * FROM products WHERE name=?',(name,)).fetchone()
+    if not product:
+        if any(c not in vals for c in ('cost_price','optom_price','chakana_price')):
+            raise ValueError(f'{name}: yangi mahsulot uchun tannarx, optom va chakana narx majburiy')
+        fields={'name':name,'category':vals.get('category') or 'Boshqa','stock':0}
+        fields.update({k:vals[k] for k in ('barcode','cost_price','optom_price','chakana_price','agent_percent') if k in vals})
+        cur=conn.execute('INSERT INTO products ('+','.join(fields)+') VALUES ('+','.join('?' for _ in fields)+')',list(fields.values()))
+        product=conn.execute('SELECT * FROM products WHERE id=?',(cur.lastrowid,)).fetchone()
+        log_audit(conn,'Excel katalog import','products',product['id'],'Yangi mahsulot, qoldiq 0')
+    old=conn.execute('SELECT * FROM catalog_items WHERE product_id=? OR name=? ORDER BY CASE WHEN product_id=? THEN 0 ELSE 1 END,id LIMIT 1',(product['id'],name,product['id'])).fetchone()
+    category=vals.get('category') or (old['category'] if old else None) or product['category'] or 'Boshqa'
+    price=vals.get('optom_price', product['optom_price'])
+    created=conn.execute('INSERT OR IGNORE INTO catalog_categories(name,sort_order) VALUES (?,(SELECT COALESCE(MAX(sort_order),0)+1 FROM catalog_categories))',(category,)).rowcount
+    if old:
+        conn.execute('UPDATE catalog_items SET category=?,price=?,product_id=?,active=1,weight=?,description=?,image_filename=? WHERE id=?',(category,price,product['id'],vals.get('weight',old['weight']),vals.get('description',old['description']),vals.get('image_filename',old['image_filename']),old['id']))
+    else:
+        conn.execute("INSERT INTO catalog_items(name,category,price,weight,description,image_filename,active,created_at,sort_order,product_id) VALUES (?,?,?,?,?,?,1,?,(SELECT COALESCE(MAX(sort_order),0)+1 FROM catalog_items),?)",(name,category,price,vals.get('weight',''),vals.get('description',''),vals.get('image_filename',''),datetime.now().strftime('%Y-%m-%d %H:%M:%S'),product['id']))
+    log_audit(conn,'Excel katalog import','catalog',name,'Katalog kartasi saqlandi')
+    return ('Yangilash' if old else 'Qo‘shish'), created
+
+@app.route('/excel-center/<kind>',methods=['GET','POST'])
+def xa_excel_section(kind):
+    if kind not in XA_IMPORTS: abort(404)
+    title,table,key,cols,module=XA_IMPORTS[kind]; xa_pro_access(module)
+    conn=get_db_connection()
+    try:
+        ensure_business_plus_schema(conn)
+        if kind=='catalog_cards': ensure_catalog_weight_column(conn)
+        if request.args.get('download') in ('template','export'):
+            if kind=='catalog_cards':
+                rows=[] if request.args['download']=='template' else conn.execute("SELECT c.name,c.category,COALESCE(p.barcode,''),p.cost_price,c.price,p.chakana_price,NULL,p.agent_percent,c.weight,c.description,c.image_filename FROM catalog_items c LEFT JOIN products p ON p.id=c.product_id ORDER BY c.id").fetchall()
+                return xa_pro_book('catalog', [('catalog',cols,rows)])
+            rows=[] if request.args['download']=='template' else conn.execute('SELECT '+','.join(cols)+' FROM '+table+(' WHERE role=\'agent\'' if kind=='agents' else '')).fetchall()
+            return xa_pro_book(kind,[(kind,cols,rows)])
+        if request.method=='GET':
+            return xa_page('''<a href="/excel-center">← Excel markazi</a><section><h2>{{title}}</h2><p><a href="?download=template">Excel namuna</a> · <a href="?download=export">Excel eksport</a></p><p>Ustunlar: {{cols|join(', ')}}</p><form method="post" enctype="multipart/form-data"><input type="hidden" name="csrf" value="{{csrf}}"><input type="file" name="file" accept=".xlsx" required><label><input type="checkbox" name="apply" value="1"> Tekshirishdan so‘ng darhol saqlash (belgilanmasa faqat tekshiruv)</label><label>Sabab <input name="correction_reason" required></label><button>Excelni tekshirish</button></form></section>''',title=title,cols=cols,csrf=xa_pro_token())
+        xa_pro_post(); reason=request.form.get('correction_reason','').strip()
+        if not reason: raise ValueError('Sabab majburiy')
+        f=request.files['file']; data=f.read(4*1024*1024+1)
+        if len(data)>4*1024*1024: raise ValueError('Fayl 4 MB dan oshmasin')
+        import zipfile
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            if sum(x.file_size for x in z.infolist())>32*1024*1024: raise ValueError('Excel hajmi katta')
+        w=load_workbook(io.BytesIO(data),read_only=True,data_only=False)
+        sh=w.active; it=sh.iter_rows(values_only=True); headers=tuple(next(it));
+        if kind=='catalog_cards' and headers==cols[:8]: cols=headers
+        if headers!=cols: raise ValueError('Yangi Excel namunasini yuklab oling va ustunlarini o‘zgartirmang')
+        conn.commit(); conn.execute('BEGIN IMMEDIATE'); seen=set(); result=[]; new_categories=0
+        for i,row in enumerate(it,2):
+            if i>2001: raise ValueError('Bir faylda 2000 qatorgacha')
+            if all(v is None for v in row): continue
+            vals=dict(zip(cols,row))
+            for c,v in list(vals.items()):
+                if kind in ('catalog','catalog_cards') and c!='name' and (v is None or (isinstance(v,str) and not v.strip())):
+                    vals.pop(c); continue
+                if isinstance(v,str) and v.startswith('='): raise ValueError(f'{i}: formula mumkin emas')
+                if c in XA_NUMERIC:
+                    v=float(v); 
+                    if not math.isfinite(v) or (v<0 and c!='debt'): raise ValueError(f'{i}: noto‘g‘ri son')
+                    if c=='agent_percent' and v>100: raise ValueError(f'{i}: agent foizi 100 dan oshmasin')
+                    if c=='tg_id':
+                        if v!=int(v) or v>=2**53: raise ValueError('Telegram ID noto‘g‘ri')
+                        v=int(v)
+                else: v=str(v or '').strip()
+                vals[c]=v
+            ident=vals[key]
+            if not ident or ident in seen: raise ValueError(f'{i}: bo‘sh yoki takroriy kalit')
+            seen.add(ident)
+            if kind=='catalog_cards':
+                action, created=xa_import_catalog_card(conn,vals)
+                new_categories+=created
+                result.append((ident,action))
+                continue
+            old=conn.execute(f'SELECT * FROM {table} WHERE {key}=?',(ident,)).fetchone()
+            if kind=='agents' and old and old['role']!='agent': raise ValueError('Boshqa rolni o‘zgartirish mumkin emas')
+            if not old and kind in ('visits','prices','stock','debt'): raise ValueError(f'{i}: avval asosiy yozuvni yarating')
+            if old:
+                fields=[c for c in vals if c!=key]
+                if fields: conn.execute(f'UPDATE {table} SET '+','.join(c+'=?' for c in fields)+f' WHERE {key}=?',[vals[c] for c in fields]+[ident])
+            else:
+                if kind=='catalog' and any(c not in vals for c in ('cost_price','optom_price','chakana_price')): raise ValueError(f'{i}: yangi mahsulot uchun tannarx, optom va chakana narx majburiy')
+                if kind=='agents': vals['role']='agent'
+                if kind=='suppliers': vals['created_at']=datetime.now().isoformat()
+                conn.execute(f'INSERT INTO {table} ('+','.join(vals)+') VALUES ('+','.join('?' for _ in vals)+')',list(vals.values()))
+            if kind in ('stock','catalog') and 'stock' in vals:
+                delta=vals['stock']-float((old['stock'] if old else 0) or 0)
+                if delta: record_stock_movement(conn,ident,delta,reason,'Excel')
+            log_audit(conn,'Excel import',table,ident,str(dict(old) if old else {})+' -> '+str(vals))
+            result.append((ident,'Yangilash' if old else 'Qo‘shish'))
+        apply=request.form.get('apply')=='1'
+        if apply: conn.commit()
+        else: conn.rollback()
+        if request.headers.get('X-XA-Inline')=='1':
+            message=f'{len(result)} qator '+('saqlandi' if apply else 'tekshirildi')
+            if kind=='catalog_cards':
+                added=sum(action=='Qo‘shish' for _,action in result)
+                message+=f'. Katalog: {added} yangi, {len(result)-added} yangilandi; {new_categories} yangi kategoriya.'
+            return jsonify(message=message)
+        return xa_page('''<a href="/excel-center/{{kind}}">← Orqaga</a><section><h2>{{'Saqlandi' if apply else 'Tekshiruv: bazaga yozilmadi'}}</h2><p>{{rows|length}} qator</p><table>{% for r in rows %}<tr><td>{{r[0]}}</td><td>{{r[1]}}</td></tr>{% endfor %}</table></section>''',kind=kind,apply=apply,rows=result)
+    except Exception as e:
+        conn.rollback()
+        if request.headers.get('X-XA-Inline')=='1': return jsonify(message=str(e)),400
+        return xa_page('<section><h2>Import bajarilmadi</h2><p>{{error}}</p><a href="/excel-center/{{kind}}">Orqaga</a></section>',error=str(e),kind=kind),400
+    finally: conn.close()
+
+@app.route('/warehouse-pro',methods=['GET','POST'])
+def xa_warehouse_pro():
+    xa_pro_access('inventory'); c=get_db_connection()
+    try:
+        c.execute('CREATE TABLE IF NOT EXISTS xa_warehouse_docs(id INTEGER PRIMARY KEY, kind TEXT, product_id INTEGER, before_qty REAL, after_qty REAL, cost REAL, reason TEXT, actor TEXT, created_at TEXT)'); c.commit()
+        if request.method=='POST':
+            xa_pro_post(); c.execute('BEGIN IMMEDIATE'); p=c.execute('SELECT * FROM products WHERE id=?',(request.form['product'],)).fetchone(); kind=request.form['kind']; q=float(request.form['qty']); reason=request.form['correction_reason'].strip()
+            if not p or not math.isfinite(q) or q<0 or not reason or kind not in ('inventory','writeoff','adjust'): raise ValueError('Ma’lumot noto‘g‘ri')
+            before=float(p['stock'] or 0); after=before-q if kind=='writeoff' else q
+            if after<0: raise ValueError('Qoldiq yetarli emas')
+            cur=c.execute('INSERT INTO xa_warehouse_docs(kind,product_id,before_qty,after_qty,cost,reason,actor,created_at) VALUES(?,?,?,?,?,?,?,?)',(kind,p['id'],before,after,p['cost_price'],reason,current_actor(),datetime.now().isoformat()))
+            c.execute('UPDATE products SET stock=? WHERE id=?',(after,p['id'])); record_stock_movement(c,p['name'],after-before,reason,'WH-'+str(cur.lastrowid)); c.commit(); return redirect('/warehouse-pro')
+        products=c.execute('SELECT * FROM products ORDER BY name').fetchall(); rows=c.execute('SELECT d.*,p.name FROM xa_warehouse_docs d LEFT JOIN products p ON p.id=d.product_id ORDER BY d.id DESC').fetchall()
+        if request.args.get('excel')=='1': return xa_pro_book('warehouse-docs',[('history',rows[0].keys() if rows else ['id'],rows)])
+        return xa_page('''<a href="/workspace">← Bosh panel</a><section><h2>Ombor nazorati</h2><div class="xa-owner-nav"><a href="/stock_receipts">Kirim nakladnoylari</a><a href="/warehouse_history">Barcha o‘zgarishlar</a><a href="/excel-center/stock">Excel qoldiq</a><a href="?excel=1">Hujjatlar Excel</a></div><form method="post"><input type="hidden" name="csrf" value="{{csrf}}"><select name="kind"><option value="inventory">Inventarizatsiya (haqiqiy qoldiq)</option><option value="adjust">Korrektirovka (yangi qoldiq)</option><option value="writeoff">Spisaniya (chiqim miqdori)</option></select><select name="product">{% for p in products %}<option value="{{p.id}}">{{p.name}} — {{p.stock}}</option>{% endfor %}</select><input name="qty" type="number" min="0" step="any" required><input name="correction_reason" placeholder="Sabab" required><button>Tasdiqlash</button></form></section><section><h2>Hujjatlar tarixi</h2><div class="scroll"><table><tr><th>№ / Sana</th><th>Mahsulot</th><th>Amal</th><th>Oldin</th><th>Keyin</th><th>Farq qiymati</th><th>Xodim / sabab</th></tr>{% for r in rows %}<tr><td>WH-{{r.id}} / {{r.created_at}}</td><td>{{r.name}}</td><td>{{r.kind}}</td><td>{{r.before_qty}}</td><td>{{r.after_qty}}</td><td>{{(r.after_qty-r.before_qty)*(r.cost or 0)}}</td><td>{{r.actor}} / {{r.reason}}</td></tr>{% endfor %}</table></div></section>''',products=products,rows=rows,csrf=xa_pro_token())
+    except Exception as e:
+        c.rollback(); return xa_page('<section>{{error}} <a href="/warehouse-pro">Orqaga</a></section>',error=str(e)),400
+    finally: c.close()
+
+
+
+@app.route('/adjust_stock_bulk',methods=['POST'])
+def adjust_stock_bulk():
+    xa_pro_access('inventory'); xa_pro_post()
+    reason=request.form.get('correction_reason','').strip()
+    if not reason or len(reason)>500: return jsonify(message='Sababni kiriting (500 belgigacha)'),400
+    c=get_db_connection()
+    try:
+        c.commit(); c.execute('BEGIN IMMEDIATE')
+        ref='KR-'+uuid.uuid4().hex[:12].upper(); count=0
+        for key,value in request.form.items():
+            if not key.startswith('delta_') or not value.strip(): continue
+            delta=float(value)
+            if not math.isfinite(delta): raise ValueError('Miqdor noto‘g‘ri')
+            if delta==0: continue
+            p=c.execute('SELECT * FROM products WHERE id=?',(int(key[6:]),)).fetchone()
+            if not p: raise ValueError('Mahsulot topilmadi')
+            before=float(p['stock'] or 0); after=before+delta
+            if not math.isfinite(after) or after<0: raise ValueError(p['name']+': qoldiq yetarli emas')
+            c.execute('UPDATE products SET stock=? WHERE id=?',(after,p['id']))
+            record_stock_movement(c,p['name'],delta,reason,ref)
+            log_audit(c,'Korrektirovka','product',p['id'],f'{ref}: {before} -> {after}; {reason}')
+            count+=1
+        if not count: raise ValueError('Kamida bitta miqdor kiriting')
+        c.commit(); return jsonify(message=f'{count} mahsulot tuzatildi. Hujjat: {ref}')
+    except Exception as e:
+        c.rollback(); return jsonify(message=str(e)),400
+    finally: c.close()
+
+
+# ===== Tenant URL and browser session isolation =====
+from flask.sessions import SecureCookieSessionInterface
+from werkzeug.utils import redirect as _xa_wsgi_redirect
+import unicodedata as _xa_unicode
+
+_xa_root_segments = {r.rule.split('/')[1] for r in app.url_map.iter_rules() if r.rule.startswith('/') and r.rule.split('/')[1] and '<' not in r.rule.split('/')[1]}
+_xa_root_segments.add('demo')
+_xa_global_segments = {'demo','xa-sales','static','apk','agent_app','staff_app','agent_catalog','healthz','registration'}
+
+def _xa_aliases():
+    with get_platform_connection() as c:
+        rows=c.execute('SELECT id,name FROM tenants ORDER BY id').fetchall()
+    ids={r['id'] for r in rows}; used=set(_xa_root_segments)|ids; result={}
+    for r in rows:
+        tid=r['id']; name=_xa_unicode.normalize('NFKD',r['name']).encode('ascii','ignore').decode().lower()
+        base=re.sub(r'[^a-z0-9]+','-',name).strip('-')[:48] or 'company'
+        alias=base; n=2
+        while alias in used and alias!=tid:
+            alias=base+'-'+str(n); n+=1
+        used.add(alias); result[tid]=alias
+    return result
+
+def _xa_prefix(tid):
+    return '/'+_xa_aliases().get(tid,tid)
+
+class _XASessionInterface(SecureCookieSessionInterface):
+    def get_cookie_name(self, app):
+        scope=request.environ.get('xa.scope','legacy')
+        return 'xa_session_'+hashlib.sha256(scope.encode()).hexdigest()[:24]
+    def get_cookie_path(self, app):
+        return request.environ.get('xa.cookie_path','/')
+    def open_session(self, app, req):
+        value=super().open_session(app,req)
+        tid=req.environ.get('xa.tenant')
+        if value is not None and tid and value.get('tenant_id') not in (None,tid):
+            value.clear()
+        if value is not None and tid and value.get('xa_owner'):
+            owner_cookie=req.cookies.get('xa_session_'+hashlib.sha256(b'owner').hexdigest()[:24])
+            try:
+                owner=self.get_signing_serializer(app).loads(owner_cookie or '',max_age=int(app.permanent_session_lifetime.total_seconds()))
+                if not owner.get('xa_owner'): value.clear()
+            except Exception: value.clear()
+        return value
+    def save_session(self, app, sess, response):
+        target=request.environ.get('xa.transfer')
+        if target:
+            old_scope=request.environ.get('xa.scope','legacy'); old_path=request.environ.get('xa.cookie_path','/')
+            request.environ['xa.scope']='tenant:'+target; request.environ['xa.cookie_path']=_xa_prefix(target)+'/'
+            try: super().save_session(app,sess,response)
+            finally:
+                request.environ['xa.scope']=old_scope; request.environ['xa.cookie_path']=old_path
+            return
+        super().save_session(app,sess,response)
+
+app.session_interface=_XASessionInterface()
+app.config.update(SESSION_COOKIE_HTTPONLY=True,SESSION_COOKIE_SAMESITE='Lax',SESSION_COOKIE_SECURE=WEB_BASE_URL.startswith('https://'))
+
+_xa_original_wsgi=app.wsgi_app
+
+def _xa_scoped_wsgi(environ,start_response):
+    path=environ.get('PATH_INFO','/'); first=path.split('/')[1]
+    if first=='xa-sales':
+        environ['xa.scope']='owner'; environ['xa.cookie_path']='/'
+    elif first and first not in _xa_root_segments:
+        aliases=_xa_aliases(); tid=next((k for k,v in aliases.items() if v==first),None)
+        if tid is None and first in aliases: tid=first
+        if tid:
+            prefix='/'+aliases[tid]; rest=path[len(first)+1:] or '/'
+            if first!=aliases[tid] and environ.get('REQUEST_METHOD') in ('GET','HEAD'):
+                query=environ.get('QUERY_STRING',''); return _xa_wsgi_redirect(prefix+rest+('?' +query if query else ''),302)(environ,start_response)
+            environ['xa.scope']='tenant:'+tid; environ['xa.tenant']=tid; environ['xa.cookie_path']=prefix+'/'
+            if rest!='/':
+                if rest.split('/')[1] in _xa_global_segments: return _xa_wsgi_redirect(prefix+'/',302)(environ,start_response)
+                environ['PATH_INFO']=rest; environ['SCRIPT_NAME']=environ.get('SCRIPT_NAME','')+prefix
+            else:
+                environ['PATH_INFO']='/'+tid+'/'
+    return _xa_original_wsgi(environ,start_response)
+
+app.wsgi_app=_xa_scoped_wsgi
+
+@app.after_request
+def _xa_scoped_response(response):
+    tid=request.environ.get('xa.tenant') or request.environ.get('xa.transfer')
+    if not tid: return response
+    prefix=_xa_prefix(tid)
+    def scoped(path):
+        if not path.startswith('/') or path.startswith('//'): return path
+        first=re.split(r'[/#?]',path[1:],1)[0]
+        if path.startswith(('/delivery/api/', '/product/')) or first in _xa_global_segments or first==prefix[1:]: return path
+        if first==tid and path=='/'+tid+'/': return prefix+'/'
+        if first=='login': return prefix+'/'
+        if not first: return prefix+('/workspace'+path[1:] if path!='/' else '/workspace')
+        if first in _xa_root_segments: return prefix+path
+        return path
+    if 'Location' in response.headers: response.headers['Location']=scoped(response.headers['Location'])
+    if response.mimetype=='text/html' and not response.is_streamed and not response.direct_passthrough:
+        body=response.get_data(as_text=True)
+        # Existing templates contain both literal HTML URLs and JavaScript fetch URLs.
+        body=re.sub(r"""(["'`])(/(?!/)[^\s"'`<>]*)""",lambda m:m[1]+scoped(m[2]),body)
+        response.set_data(body)
     return response
 
 
+app.after_request_funcs[None].remove(_xa_scoped_response)
+app.after_request_funcs[None].insert(0,_xa_scoped_response)
 
 
+@app.get('/apk/api/version')
+def apk_version():
+    with get_platform_connection() as c:
+        import json
+        raw = _platform_setting_value(c, 'apk_release_v1', '{}')
+        release = json.loads(raw)
+    response = jsonify(release)
+    response.headers['Cache-Control'] = 'no-store'
+    return response
+
+@app.route('/xa-sales/apk-versions', methods=['GET','POST'])
+def xa_apk_versions():
+    if not session.get('xa_owner'):
+        return redirect(url_for('xa_sales_login'))
+    import json
+    message = ''
+    with get_platform_connection() as c:
+        release = json.loads(_platform_setting_value(c, 'apk_release_v1', '{}'))
+        if request.method == 'POST':
+            xa_pro_check = session.get('xa_apk_release_csrf','')
+            if not xa_pro_check or not hmac.compare_digest(xa_pro_check, request.form.get('csrf','')):
+                return 'CSRF', 403
+            try:
+                version = int(request.form.get('version_code',''))
+                name = request.form.get('version_name','').strip()[:80]
+                url = request.form.get('url','').strip()
+                if version < 5 or version > 2100000000 or version < int(release.get('version_code',0)) or not name or not re.fullmatch(r'https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/releases/download/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\.apk',url):
+                    raise ValueError()
+                release = dict(version_code=version, version_name=name, url=url, notes=request.form.get('notes','')[:2000])
+                c.execute('INSERT INTO platform_settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',('apk_release_v1',json.dumps(release)))
+                c.commit()
+                message = 'Versiya e’lon qilindi.'
+            except ValueError:
+                message = 'Versiya kodi va GitHub Releases APK manzilini tekshiring.'
+    return xa_page('''<a href="/xa-sales">← Boshqaruv</a><h2>APK versiyalari</h2><p>{{message}}</p><form method="post"><input type="hidden" name="csrf" value="{{csrf}}"><label>Version code<input name="version_code" type="number" min="5" required value="{{r.get('version_code',5)}}"></label><label>Versiya nomi<input name="version_name" required value="{{r.get('version_name','1.4')}}"></label><label>GitHub Releases APK URL<input name="url" type="url" required value="{{r.get('url','')}}"></label><label>Yangiliklar<textarea name="notes">{{r.get('notes','')}}</textarea></label><button>E’lon qilish</button></form>''',message=message,r=release,csrf=session.setdefault('xa_apk_release_csrf',uuid.uuid4().hex))
 
 
-def run_scheduled_notifications():
-    from pathlib import Path
-    from html import escape
+@app.route('/xa-sales/backup-now', methods=['GET','POST'])
+def xa_backup_now():
+    if not session.get('xa_owner'): return redirect(url_for('xa_sales_login'))
+    token=session.setdefault('xa_backup_csrf',uuid.uuid4().hex)
+    message=''
+    if request.method=='POST':
+        if not hmac.compare_digest(token,request.form.get('csrf','')): return 'CSRF',403
+        message='Zaxira muvaffaqiyatli' if backup_platform_and_tenants() else 'Zaxira xatosi: PythonAnywhere loglarini tekshiring'
+    return xa_page('<section><h2>Bulut zaxirasi</h2><p>{{message}}</p><p>Oxirgi zaxira: {{health.backup_at}}</p><form method="post"><input type="hidden" name="csrf" value="{{token}}"><button>Zaxiralash</button></form><a href="/xa-sales/system">Tizim nazorati</a></section>',message=message,health=_v8_health,token=token)
 
-    now = datetime.now(timezone(timedelta(hours=5)))
-    day = now.strftime('%Y-%m-%d')
+@app.get('/demo')
+def xa_demo():
+    return xa_page('<section class="hero"><h1>Xoji Aka demo</h1><p>Namuna ma’lumotlari. Haqiqiy mijoz bazasiga ulanmagan.</p></section><section><h2>Kunlik savdo</h2><p>12 buyurtma · 2 450 000 so‘m · 8 tashrif</p><h2>Ombor</h2><table><tr><th>Mahsulot</th><th>Qoldiq</th></tr><tr><td>Namuna A</td><td>120</td></tr><tr><td>Namuna B</td><td>45</td></tr></table><h2>Qarzdorlik</h2><p>Namuna do‘kon: 350 000 so‘m</p><a href="/#register">Ariza yuborish</a></section>')
 
-    state = Path(DB_NAME + '.tasks.' + day)
-    sent = set()
+# Xoji Aka — embedded agent KPI
 
-    if state.exists():
-        sent = set(state.read_text().splitlines())
-
-    def send_once(tag, chat_id, message, **kwargs):
-        if tag in sent:
-            return
-
+def xa_kpi_month(value=None):
+    from datetime import timezone, timedelta
+    default = datetime.now(timezone(timedelta(hours=5))).strftime('%Y-%m')
+    if value and re.fullmatch(r'\d{4}-\d{2}', value):
         try:
-            bot.send_message(
-                chat_id, message, timeout=5, **kwargs
-            )
-            with state.open('a', encoding='utf-8') as f:
-                f.write(tag + '\n')
-                f.flush()
-                os.fsync(f.fileno())
-            sent.add(tag)
-        except Exception as error:
-            app.logger.warning(
-                'Notification error: %s',
-                type(error).__name__
-            )
+            datetime.strptime(value, '%Y-%m')
+            return value
+        except ValueError:
+            pass
+    return default
 
-    conn = get_db_connection()
 
+def xa_kpi_init(c):
+    c.execute('''CREATE TABLE IF NOT EXISTS agent_kpi (
+        agent_id INTEGER NOT NULL, month TEXT NOT NULL,
+        sales_target REAL NOT NULL DEFAULT 0, akb_target INTEGER NOT NULL DEFAULT 0,
+        visit_target INTEGER NOT NULL DEFAULT 0, bonus REAL NOT NULL DEFAULT 0,
+        PRIMARY KEY(agent_id,month))''')
+
+
+def xa_kpi_rows(c, month):
+    xa_kpi_init(c)
+    rows=[]
+    for a in c.execute("SELECT tg_id,name FROM users WHERE lower(role)='agent' ORDER BY name").fetchall():
+        p=c.execute('SELECT * FROM agent_kpi WHERE agent_id=? AND month=?',(a['tg_id'],month)).fetchone()
+        targets=[p[k] if p else 0 for k in ('sales_target','akb_target','visit_target')]
+        bonus=p['bonus'] if p else 0
+        duplicate=c.execute("SELECT COUNT(*) FROM users WHERE lower(role)='agent' AND name=?",(a['name'],)).fetchone()[0]>1
+        sales=c.execute("SELECT COALESCE(SUM(total_sum),0) FROM orders WHERE agent_name=? AND substr(date,1,7)=? AND status='Yetkazildi'",(a['name'],month)).fetchone()[0]
+        akb=c.execute('SELECT COUNT(DISTINCT shop_id) FROM shop_visits WHERE agent_name=? AND substr(visit_date,1,7)=?',(a['name'],month)).fetchone()[0]
+        visits=c.execute('SELECT COUNT(*) FROM (SELECT DISTINCT shop_id,substr(visit_date,1,10) FROM shop_visits WHERE agent_name=? AND substr(visit_date,1,7)=?)',(a['name'],month)).fetchone()[0]
+        actual=[sales,akb,visits]
+        pct=[round(max(0,v)*100/t,1) if t>0 else 0 for v,t in zip(actual,targets)]
+        active=[min(100,v) for v,t in zip(pct,targets) if t>0]
+        score=round(sum(active)/len(active),1) if active and not duplicate else 0
+        earned=bonus if active and all(v>=t for v,t in zip(actual,targets) if t>0) and not duplicate else 0
+        rows.append(dict(id=a['tg_id'],name=a['name'],targets=targets,actual=actual,pct=pct,score=score,bonus=bonus,earned=earned,duplicate=duplicate))
+    return sorted(rows,key=lambda r:(r['score'],r['actual'][0]),reverse=True)
+
+
+def xa_kpi_allowed():
+    tid=session.get('tenant_id')
+    if not tid or not session.get('logged_in') or session.get('role')!='admin': return False
+    t=xa_tenant(tid)
+    return bool(t and xa_active(t) and 'agents' in xa_modules(t))
+
+
+@app.context_processor
+def xa_kpi_context():
+    if request.endpoint!='index' or not xa_kpi_allowed(): return {'xa_kpi_panel':None}
+    month=xa_kpi_month(request.args.get('kpi_month'))
+    c=None
     try:
-        st = conn.execute(
-            'SELECT * FROM daily_report_settings WHERE id=1'
-        ).fetchone()
-
-        if st and st['enabled'] and \
-           now.strftime('%H:%M') >= st['send_time'] and \
-           'daily_report' not in sent:
-
-            r = conn.execute(
-                "SELECT COALESCE(SUM(total_sum),0) t,"
-                "COALESCE(SUM(cost_total),0) c,COUNT(*) n "
-                "FROM orders WHERE substr(date,1,10)=? "
-                "AND status!='Bekor'", (day,)
-            ).fetchone()
-
-            e = conn.execute(
-                "SELECT COALESCE(SUM(amount),0) e "
-                "FROM expenses WHERE substr(date,1,10)=?",
-                (day,)
-            ).fetchone()['e']
-
-            debt = conn.execute(
-                'SELECT COALESCE(SUM(debt),0) d FROM shops'
-            ).fetchone()['d']
-
-            profit = (
-                safe_number(r['t'])
-                - safe_number(r['c'])
-                - safe_number(e)
-            )
-
-            msg = (
-                f"📊 XOJI AKA — KUNLIK HISOBOT\n"
-                f"Tushum: {safe_number(r['t']):,.0f} so‘m\n"
-                f"Taxminiy foyda: {profit:,.0f} so‘m\n"
-                f"Buyurtmalar: {r['n']} ta\n"
-                f"Jami qarz: {safe_number(debt):,.0f} so‘m"
-            )
-
-            send_once('daily_report', ADMIN_ID, msg)
-
-        if 8 <= now.hour < 20:
-            agents = conn.execute(
-                "SELECT tg_id,name,territory FROM users "
-                "WHERE role LIKE '%agent%'"
-            ).fetchall()
-
-            shops = conn.execute(
-                "SELECT name,territory,region,debt,next_visit_date "
-                "FROM shops "
-                "WHERE COALESCE(next_visit_date,'')!='' "
-                "AND next_visit_date<=? "
-                "ORDER BY next_visit_date,name", (day,)
-            ).fetchall()
-
-            for agent in agents:
-                if not agent['tg_id']:
-                    continue
-
-                tag = 'visit_' + str(agent['tg_id'])
-
-                if tag in sent:
-                    continue
-
-                territory = (agent['territory'] or '').strip()
-
-                relevant = [
-                    sh for sh in shops
-                    if not territory or not sh['territory']
-                    or sh['territory'] == territory
-                ]
-
-                if not relevant:
-                    continue
-
-                lines = [
-                    "📅 AKB TASHRIF ESLATMASI",
-                    f"👤 Agent: {agent['name']}",
-                    ""
-                ]
-
-                for sh in relevant[:30]:
-                    due = sh['next_visit_date']
-                    status = (
-                        '🔴 KECHIKKAN' if due < day
-                        else '🟡 BUGUN'
-                    )
-                    area = sh['territory'] or sh['region'] or 'Hudud belgilanmagan'
-                    lines.append(
-                        f"{status} — {sh['name']} | {area} | "
-                        f"Qarz: {safe_number(sh['debt']):,.0f} so‘m | "
-                        f"Reja: {due}"
-                    )
-
-                lines.append(
-                    "\nWeb kabinetda tashrifni qayd eting."
-                )
-
-                send_once(
-                    tag,
-                    int(agent['tg_id']),
-                    '\n'.join(lines)[:4000]
-                )
-
+        c=get_db_connection()
+        rows=xa_kpi_rows(c,month)
+        c.commit()
+        return {'xa_kpi_panel':dict(month=month,rows=rows,csrf=session.setdefault('xa_kpi_csrf',uuid.uuid4().hex),message=session.pop('xa_kpi_message',''))}
+    except Exception:
+        app.logger.exception('KPI hisoblash xatosi')
+        return {'xa_kpi_panel':dict(month=month,rows=[],error='KPI ma’lumotlarini yuklab bo‘lmadi.')}
     finally:
-        conn.close()
+        if c is not None: c.close()
 
 
-@app.route('/scheduled-tasks/<key>', methods=['GET'])
-def scheduled_tasks(key):
-    secret = os.environ.get('TASK_SECRET', '')
+@app.post('/agents/kpi/save')
+def xa_kpi_save():
+    if not xa_kpi_allowed(): abort(403)
+    token=session.get('xa_kpi_csrf','')
+    if not token or not hmac.compare_digest(token,request.form.get('csrf','')): abort(403)
+    month=xa_kpi_month(request.form.get('month'))
+    c=None
+    try:
+        if month!=request.form.get('month'): raise ValueError('Oy')
+        aid=int(request.form['agent_id'])
+        vals=[float(request.form[k]) for k in ('sales_target','akb_target','visit_target','bonus')]
+        if any(not math.isfinite(v) or v<0 or v>1e15 for v in vals) or any(not v.is_integer() for v in vals[1:3]): raise ValueError('Reja')
+        c=get_db_connection()
+        with c:
+            xa_kpi_init(c)
+            if not c.execute("SELECT 1 FROM users WHERE tg_id=? AND lower(role)='agent'",(aid,)).fetchone(): raise ValueError('Agent')
+            c.execute('''INSERT INTO agent_kpi VALUES (?,?,?,?,?,?) ON CONFLICT(agent_id,month) DO UPDATE SET sales_target=excluded.sales_target,akb_target=excluded.akb_target,visit_target=excluded.visit_target,bonus=excluded.bonus''',(aid,month,*vals))
+            log_audit(c,'KPI rejasi','agent',str(aid),str((month,vals)))
+        session['xa_kpi_message']='Reja saqlandi.'
+    except (ValueError,KeyError,TypeError,OverflowError):
+        session['xa_kpi_message']='Reja ma’lumotlarini tekshiring.'
+    except Exception:
+        app.logger.exception('KPI saqlash xatosi')
+        session['xa_kpi_message']='Rejani saqlab bo‘lmadi.'
+    finally:
+        if c is not None: c.close()
+    return redirect('/workspace?kpi_month='+month+'#tab-agents')
 
-    if not secret or not hmac.compare_digest(secret, key):
-        return 'Forbidden', 403
 
+
+# ===== XA warehouse returns and losses =====
+def xa_returns_allowed():
+    tid=session.get('tenant_id')
+    if not tid or not session.get('logged_in') or session.get('role')!='admin': return False
+    t=xa_tenant(tid)
+    return bool(t and xa_active(t) and 'inventory' in xa_modules(t))
+
+def xa_returns_init(c):
+    c.execute("""CREATE TABLE IF NOT EXISTS xa_returns (
+        id INTEGER PRIMARY KEY, token TEXT UNIQUE NOT NULL,
+        product_id INTEGER NOT NULL, product_name TEXT NOT NULL,
+        kind TEXT NOT NULL, qty REAL NOT NULL, cost REAL NOT NULL,
+        reason TEXT NOT NULL, source TEXT NOT NULL, actor TEXT NOT NULL,
+        created_at TEXT NOT NULL)""")
+
+@app.context_processor
+def xa_returns_context():
+    if request.endpoint!='index' or not xa_returns_allowed(): return {'xa_returns_panel':None}
+    c=None
+    try:
+        c=get_db_connection(); xa_returns_init(c); c.commit()
+        rows=c.execute('SELECT * FROM xa_returns ORDER BY id DESC LIMIT 100').fetchall()
+        loss=c.execute("SELECT COALESCE(SUM(qty*cost),0) FROM xa_returns WHERE kind IN ('brak','expired','return_bad') AND substr(created_at,1,7)=?",(xa_kpi_month(),)).fetchone()[0]
+        return {'xa_returns_panel':dict(rows=rows,loss=loss,products=c.execute('SELECT id,name,stock FROM products ORDER BY name').fetchall(),csrf=session.setdefault('xa_returns_csrf',uuid.uuid4().hex),token=uuid.uuid4().hex,message=session.pop('xa_returns_message',''))}
+    except Exception:
+        app.logger.exception('Ombor nazorati'); return {'xa_returns_panel':None}
+    finally:
+        if c is not None: c.close()
+
+@app.post('/warehouse/returns/save')
+def xa_returns_save():
+    if not xa_returns_allowed(): abort(403)
+    csrf=session.get('xa_returns_csrf','')
+    if not csrf or not hmac.compare_digest(csrf,request.form.get('csrf','')): abort(403)
+    c=None
+    try:
+        kind=request.form['kind']; qty=float(request.form['qty']); pid=int(request.form['product_id']); token=request.form['token']
+        reason=request.form.get('reason','').strip(); source=request.form.get('source','').strip()
+        if kind not in ('return_good','return_bad','brak','expired') or not math.isfinite(qty) or not 0<qty<=1e9 or not reason or len(reason)>500 or len(source)>200 or not re.fullmatch('[0-9a-f]{32}',token): raise ValueError('Ma’lumotlarni tekshiring')
+        if kind.startswith('return_') and not source: raise ValueError('Do‘kon yoki nakladnoy raqamini kiriting')
+        c=get_db_connection(); xa_returns_init(c); c.commit(); c.execute('BEGIN IMMEDIATE')
+        if c.execute('SELECT 1 FROM xa_returns WHERE token=?',(token,)).fetchone():
+            c.rollback(); session['xa_returns_message']='Hujjat avval saqlangan.'; return redirect('/workspace#tab-inventory')
+        p=c.execute('SELECT * FROM products WHERE id=?',(pid,)).fetchone()
+        if not p: raise ValueError('Mahsulot topilmadi')
+        delta=qty if kind=='return_good' else (-qty if kind in ('brak','expired') else 0)
+        stock=float(p['stock'] or 0); cost=float(p['cost_price'] or 0)
+        if not math.isfinite(stock+delta) or stock+delta<0 or not math.isfinite(cost) or cost<0: raise ValueError('Qoldiq yoki tannarx noto‘g‘ri')
+        stamp=datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+        cur=c.execute('INSERT INTO xa_returns(token,product_id,product_name,kind,qty,cost,reason,source,actor,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)',(token,pid,p['name'],kind,qty,cost,reason,source,current_actor(),stamp))
+        ref='VR-'+str(cur.lastrowid)
+        if delta:
+            c.execute('UPDATE products SET stock=? WHERE id=?',(stock+delta,pid)); record_stock_movement(c,p['name'],delta,kind+': '+reason,ref)
+        log_audit(c,'Vozvrat / brak','product',pid,ref+' '+kind+' '+str(qty)+' '+reason)
+        c.commit(); session['xa_returns_message']='Saqlandi: '+ref
+    except (ValueError,KeyError,TypeError,OverflowError) as e:
+        if c is not None: c.rollback()
+        session['xa_returns_message']=str(e)
+    except Exception:
+        if c is not None: c.rollback()
+        app.logger.exception('Vozvrat saqlash'); session['xa_returns_message']='Saqlashda xato.'
+    finally:
+        if c is not None: c.close()
+    return redirect('/workspace#tab-inventory')
+
+def xa_promo_init(c):
+    c.execute('CREATE TABLE IF NOT EXISTS xa_promos (product_id INTEGER PRIMARY KEY, min_qty REAL NOT NULL, percent REAL NOT NULL, start_day TEXT NOT NULL, end_day TEXT NOT NULL)')
+
+def xa_promo_allowed():
+    tid=session.get('tenant_id')
+    if not tid or not session.get('logged_in') or session.get('role')!='admin': return False
+    t=xa_tenant(tid)
+    return bool(t and xa_active(t) and 'catalog' in xa_modules(t))
+
+def xa_promo_discount(c,pid,qty,price):
+    xa_promo_init(c)
+    day=datetime.now().strftime('%Y-%m-%d')
+    r=c.execute('SELECT percent FROM xa_promos WHERE product_id=? AND min_qty<=? AND start_day<=? AND end_day>=?',(pid,qty,day,day)).fetchone()
+    return round(qty*price*r[0]/100,2) if r else 0
+
+@app.context_processor
+def xa_promo_context():
+    if request.endpoint!='index' or not xa_promo_allowed(): return {'xa_promo':None}
+    c=get_db_connection()
+    try:
+        xa_promo_init(c); c.commit()
+        return {'xa_promo':dict(rows=c.execute('SELECT p.id,p.name,a.min_qty,a.percent,a.start_day,a.end_day FROM products p LEFT JOIN xa_promos a ON p.id=a.product_id ORDER BY p.name').fetchall(),csrf=session.setdefault('xa_promo_csrf',uuid.uuid4().hex),message=session.pop('xa_promo_message',''))}
+    finally: c.close()
+
+@app.post('/catalog/promo/save')
+def xa_promo_save():
+    if not xa_promo_allowed(): abort(403)
+    token=session.get('xa_promo_csrf','')
+    if not token or not hmac.compare_digest(token,request.form.get('csrf','')): abort(403)
+    c=get_db_connection()
+    try:
+        with c:
+            xa_promo_init(c)
+            pid=int(request.form['pid'])
+            if not c.execute('SELECT 1 FROM products WHERE id=?',(pid,)).fetchone(): raise ValueError()
+            if request.form.get('action')=='delete':
+                c.execute('DELETE FROM xa_promos WHERE product_id=?',(pid,))
+            else:
+                qty=float(request.form['qty']); pct=float(request.form['pct']); start=request.form['start']; end=request.form['end']
+                if not math.isfinite(qty) or not 0<qty<=1e9 or not math.isfinite(pct) or not 0<pct<=100: raise ValueError()
+                if datetime.strptime(start,'%Y-%m-%d')>datetime.strptime(end,'%Y-%m-%d'): raise ValueError()
+                c.execute('INSERT OR REPLACE INTO xa_promos VALUES(?,?,?,?,?)',(pid,qty,pct,start,end))
+            log_audit(c,'Aksiya','product',pid,request.form.get('action','save'))
+        session['xa_promo_message']='Aksiya saqlandi.'
+    except (ValueError,KeyError,TypeError,OverflowError): session['xa_promo_message']='Ma’lumotlarni tekshiring.'
+    finally: c.close()
+    return redirect('/workspace#tab-catalog')
+
+
+# XA Market: tenant-scoped customer access and order requests
+from werkzeug.security import generate_password_hash, check_password_hash
+
+def xa_market_init(c):
+    c.execute('CREATE TABLE IF NOT EXISTS xa_market_accounts (shop_id INTEGER PRIMARY KEY, login TEXT UNIQUE NOT NULL, pw TEXT NOT NULL)')
+    c.execute('CREATE TABLE IF NOT EXISTS xa_market_requests (id INTEGER PRIMARY KEY, shop_id INTEGER NOT NULL, product_id INTEGER NOT NULL, qty REAL NOT NULL, price REAL NOT NULL, created TEXT NOT NULL, status TEXT NOT NULL DEFAULT "Yangi")')
+
+def xa_market_tenant(tid):
+    t=xa_tenant(tid)
+    return t if xa_active(t) and {'clients','catalog','orders'}.issubset(xa_modules(t)) else None
+
+@app.context_processor
+def xa_market_context():
+    if request.endpoint!='index' or session.get('role')!='admin' or not session.get('logged_in') or not session.get('tenant_id'): return {}
+    tid=session['tenant_id']
+    if not xa_market_tenant(tid): return {}
+    c=apk_db(tid)
+    try:
+        xa_market_init(c); c.commit()
+        return dict(xa_market=dict(shops=c.execute('SELECT s.id,s.name,a.login FROM shops s LEFT JOIN xa_market_accounts a ON a.shop_id=s.id ORDER BY s.name').fetchall(), requests=c.execute('SELECT r.*,s.name AS shop,p.name AS product FROM xa_market_requests r JOIN shops s ON s.id=r.shop_id JOIN products p ON p.id=r.product_id ORDER BY r.id DESC LIMIT 100').fetchall(), csrf=session.setdefault('market_admin_csrf',uuid.uuid4().hex),url=url_for('xa_market_login',tid=tid)))
+    finally: c.close()
+
+@app.post('/market-admin/account')
+def xa_market_account():
+    abort(403)
+    tid=session.get('tenant_id')
+    if not tid or not session.get('logged_in') or session.get('role')!='admin' or not xa_market_tenant(tid): abort(403)
+    if not session.get('market_admin_csrf') or not hmac.compare_digest(session['market_admin_csrf'],request.form.get('csrf','')): abort(403)
+    c=apk_db(tid)
+    try:
+        with c:
+            xa_market_init(c); sid=int(request.form['shop_id'])
+            if not c.execute('SELECT 1 FROM shops WHERE id=?',(sid,)).fetchone(): abort(404)
+            if request.form.get('action')=='delete': c.execute('DELETE FROM xa_market_accounts WHERE shop_id=?',(sid,))
+            else:
+                login=request.form.get('login','').strip().lower(); pw=request.form.get('password','')
+                if not 3<=len(login)<=80 or not 10<=len(pw)<=128: return 'Login 3–80, parol 10–128 belgi',400
+                c.execute('INSERT INTO xa_market_accounts VALUES(?,?,?) ON CONFLICT(shop_id) DO UPDATE SET login=excluded.login,pw=excluded.pw',(sid,login,generate_password_hash(pw)))
+    except (ValueError,KeyError,sqlite3.IntegrityError): return 'Login yoki do‘kon ma’lumoti xato',400
+    finally: c.close()
+    return redirect('/workspace#tab-clients')
+
+@app.route('/market/<tid>/login',methods=['GET','POST'])
+def xa_market_login(tid):
+    return "Buyurtmalar faqat Telegram bot orqali qabul qilinadi", 403
+    if not xa_market_tenant(tid): abort(404)
+    if request.method=='POST':
+        c=apk_db(tid)
+        try:
+            xa_market_init(c); c.commit()
+            a=c.execute('SELECT * FROM xa_market_accounts WHERE login=?',(request.form.get('login','').strip().lower(),)).fetchone()
+            if not a or not check_password_hash(a['pw'],request.form.get('password','')): return 'Login yoki parol xato',401
+            session['market_auth']=[tid,a['shop_id'],hashlib.sha256(a['pw'].encode()).hexdigest()]; session['market_csrf']=uuid.uuid4().hex
+            return redirect(url_for('xa_market_home',tid=tid))
+        finally: c.close()
+    return xa_page('<section><h2>Do‘konchilar kabineti</h2><form method="post"><input name="login" placeholder="Login" required><input name="password" type="password" placeholder="Parol" required><button>Kirish</button></form></section>')
+
+@app.route('/market/<tid>',methods=['GET','POST'])
+def xa_market_home(tid):
+    return "Buyurtmalar faqat Telegram bot orqali qabul qilinadi", 403
+    if not xa_market_tenant(tid): abort(404)
+    auth=session.get('market_auth',[])
+    if len(auth)!=3 or auth[0]!=tid: return redirect(url_for('xa_market_login',tid=tid))
+    c=apk_db(tid)
+    try:
+        xa_market_init(c); c.commit()
+        shop=c.execute('SELECT s.* FROM shops s JOIN xa_market_accounts a ON a.shop_id=s.id WHERE s.id=?',(auth[1],)).fetchone()
+        account=c.execute('SELECT pw FROM xa_market_accounts WHERE shop_id=?',(auth[1],)).fetchone()
+        if not shop or not account or not hmac.compare_digest(hashlib.sha256(account['pw'].encode()).hexdigest(),auth[2]): session.pop('market_auth',None); return redirect(url_for('xa_market_login',tid=tid))
+        if request.method=='POST':
+            if not session.get('market_csrf') or not hmac.compare_digest(session['market_csrf'],request.form.get('csrf','')): abort(403)
+            if request.form.get('logout'): session.pop('market_auth',None); return redirect(url_for('xa_market_login',tid=tid))
+            try: pid=int(request.form['pid']); qty=float(request.form['qty'])
+            except (ValueError,KeyError): abort(400)
+            with c:
+                p=c.execute('SELECT * FROM products WHERE id=?',(pid,)).fetchone()
+                if not p or not math.isfinite(qty) or not 0<qty<=min(p['stock'],1000000): return 'Miqdor yoki qoldiq xato',400
+                c.execute('INSERT INTO xa_market_requests(shop_id,product_id,qty,price,created) VALUES(?,?,?,?,?)',(shop['id'],pid,qty,p['optom_price'],datetime.now().isoformat(timespec='minutes')))
+            return redirect(url_for('xa_market_home',tid=tid))
+        return xa_page('''<section><h2>{{shop.name}}</h2><p>Qarzdorlik: {{shop.debt}} so‘m</p><form method="post"><input type="hidden" name="csrf" value="{{csrf}}"><button name="logout" value="1">Chiqish</button></form></section><section><h2>Katalog</h2><p>So‘rov admin tasdiqlamaguncha buyurtma emas.</p>{% for p in products %}<form method="post"><input type="hidden" name="csrf" value="{{csrf}}"><input type="hidden" name="pid" value="{{p.id}}">{{p.name}} — {{p.optom_price}} so‘m <input type="number" name="qty" min="0.001" step="any" max="{{p.stock}}" required><button>So‘rov yuborish</button></form>{% endfor %}</section><section><h2>So‘rovlar tarixi</h2>{% for r in rows %}<p>#{{r.id}} {{r.product}} — {{r.qty}} — {{r.status}}</p>{% endfor %}</section><section><h2>Buyurtmalar tarixi</h2>{% for o in orders %}<p>#{{o.id}} {{o.date}} — {{o.total_sum}} so‘m — {{o.status}}</p>{% endfor %}</section>''',shop=shop,csrf=session['market_csrf'],products=c.execute('SELECT id,name,optom_price,stock FROM products WHERE stock>0 ORDER BY name').fetchall(),rows=c.execute('SELECT r.*,p.name AS product FROM xa_market_requests r JOIN products p ON p.id=r.product_id WHERE shop_id=? ORDER BY r.id DESC LIMIT 100',(shop['id'],)).fetchall(),orders=c.execute('SELECT id,date,total_sum,status FROM orders WHERE shop_name=? ORDER BY id DESC LIMIT 100',(shop['name'],)).fetchall())
+    finally: c.close()
+
+
+
+# XA consolidated delivery and dashboard extension
+
+def xa_delivery_enabled(tid):
+    t=xa_tenant(tid)
+    return xa_active(t) and {'delivery','orders'}.issubset(xa_modules(t))
+
+def xa_delivery_schema(c):
+    c.execute('CREATE TABLE IF NOT EXISTS xa_delivery_accounts (staff_id INTEGER PRIMARY KEY, login TEXT UNIQUE NOT NULL, pw TEXT NOT NULL)')
+    c.execute('CREATE TABLE IF NOT EXISTS xa_delivery_assign (order_id INTEGER PRIMARY KEY, staff_id INTEGER NOT NULL, failure TEXT DEFAULT \'\')')
+    c.execute('CREATE TABLE IF NOT EXISTS xa_delivery_receipts (order_id INTEGER PRIMARY KEY, staff_id INTEGER NOT NULL, amount REAL NOT NULL)')
+    c.execute('CREATE TABLE IF NOT EXISTS xa_delivery_events (staff_id INTEGER NOT NULL, operation_id TEXT NOT NULL, order_id INTEGER NOT NULL, action TEXT NOT NULL, amount REAL NOT NULL, reason TEXT NOT NULL, event_at TEXT NOT NULL, shop_name TEXT NOT NULL, total_sum REAL NOT NULL, PRIMARY KEY(staff_id,operation_id))')
+    c.commit()
+
+def xa_delivery_scope(c, uid):
+    u=c.execute('SELECT territory FROM users WHERE tg_id=? AND role=?',(uid,'ekspeditor')).fetchone()
+    if not u: return []
+    return [x.strip() for x in (u[0] or '').split(',') if x.strip()]
+
+def xa_delivery_allowed(c, uid, oid):
+    row=c.execute("SELECT d.staff_id,COALESCE(NULLIF(s.territory,''),s.region,'') AS area FROM orders o LEFT JOIN shops s ON s.name=o.shop_name LEFT JOIN xa_delivery_assign d ON d.order_id=o.id WHERE o.id=?",(oid,)).fetchone()
+    if not row: return False
+    if row['staff_id'] is not None: return row['staff_id']==uid
+    areas=xa_delivery_scope(c,uid)
+    return '*' in areas or row['area'] in areas
+
+def xa_delivery_signer():
+    return URLSafeTimedSerializer(app.secret_key,salt='xa-delivery-v1')
+
+def xa_delivery_auth():
+    try:
+        tid,uid,digest=xa_delivery_signer().loads(request.headers.get('Authorization','').removeprefix('Bearer '),max_age=86400*30)
+        if not xa_delivery_enabled(tid): return None
+        c=apk_db(tid)
+        try:
+            xa_delivery_schema(c)
+            u=c.execute("SELECT a.*,u.name FROM xa_delivery_accounts a JOIN users u ON u.tg_id=a.staff_id WHERE a.staff_id=? AND u.role='ekspeditor'",(uid,)).fetchone()
+            if u and hmac.compare_digest(digest,hashlib.sha256(u['pw'].encode()).hexdigest()): return tid,uid,u['name']
+        finally: c.close()
+    except (BadSignature,ValueError,TypeError): pass
+    return None
+
+@app.post('/delivery/api/login')
+def xa_delivery_login():
+    d=request.get_json(silent=True) or {}
+    tid=XOJI_TENANT
+    if not xa_delivery_enabled(tid): return jsonify(error='Korxona yoki modul faol emas'),403
+    c=apk_db(tid)
+    try:
+        xa_delivery_schema(c)
+        u=c.execute("SELECT a.* FROM xa_delivery_accounts a JOIN users u ON u.tg_id=a.staff_id WHERE a.login=? AND u.role='ekspeditor'",(str(d.get('login','')),)).fetchone()
+        if not u or not check_password_hash(u['pw'],str(d.get('password',''))): return jsonify(error='Login yoki parol xato'),401
+        return jsonify(token=xa_delivery_signer().dumps([tid,u['staff_id'],hashlib.sha256(u['pw'].encode()).hexdigest()]))
+    finally: c.close()
+
+@app.get('/delivery/api/data')
+def xa_delivery_data():
+    a=xa_delivery_auth()
+    if not a: return jsonify(error='Qayta kiring'),401
+    c=apk_db(a[0])
+    try:
+        xa_delivery_schema(c)
+        rows=c.execute("SELECT o.id,o.shop_name,o.items_text,o.total_sum,o.date,o.status,s.phone,s.region,s.landmark,d.failure FROM orders o LEFT JOIN xa_delivery_assign d ON d.order_id=o.id LEFT JOIN shops s ON s.name=o.shop_name WHERE o.status='Otgruzka' ORDER BY o.id").fetchall()
+        history=[dict(r) for r in c.execute('SELECT order_id,action,amount,reason,event_at,shop_name,total_sum FROM xa_delivery_events WHERE staff_id=? ORDER BY event_at DESC LIMIT 1000',(a[1],))]
+        return jsonify(name=a[2],orders=[dict(r) for r in rows if xa_delivery_allowed(c,a[1],r['id'])],history=history)
+    finally: c.close()
+
+@app.post('/delivery/assign')
+def xa_delivery_assign():
+    tid=session.get('tenant_id')
+    if not tid or not session.get('logged_in') or session.get('role')!='admin' or not xa_delivery_enabled(tid): abort(403)
+    if not session.get('xa_delivery_csrf') or not hmac.compare_digest(session['xa_delivery_csrf'],request.form.get('csrf','')): abort(403)
+    c=apk_db(tid)
+    try:
+        xa_delivery_schema(c)
+        oid=int(request.form['oid']); uid=int(request.form['uid'])
+        with c:
+            c.execute('BEGIN IMMEDIATE')
+            if not c.execute("SELECT 1 FROM orders WHERE id=? AND status='Otgruzka'",(oid,)).fetchone(): abort(409)
+            if not c.execute("SELECT 1 FROM users WHERE tg_id=? AND role='ekspeditor'",(uid,)).fetchone(): abort(400)
+            c.execute("INSERT INTO xa_delivery_assign(order_id,staff_id) VALUES(?,?) ON CONFLICT(order_id) DO UPDATE SET staff_id=excluded.staff_id,failure=''",(oid,uid))
+    finally: c.close()
+    return redirect('/workspace#tab-agents')
+
+@app.post('/delivery/api/done')
+def xa_delivery_done():
+    a=xa_delivery_auth()
+    if not a: return jsonify(error='Qayta kiring'),401
+    d=request.get_json(silent=True) or {}
+    operation_id=str(d.get('operation_id',''))
+    if operation_id and not re.fullmatch(r'[A-Za-z0-9_-]{16,80}',operation_id): return jsonify(error='Operation ID xato'),400
+    try:
+        oid=int(d['order_id']); amount=float(d.get('amount',0)); action=d.get('action','done'); reason=str(d.get('reason','')).strip()[:300]
+        if not 0<=amount<float('inf') or action not in ('done','failed') or (action=='failed' and (not reason or amount)): raise ValueError()
+    except (ValueError,TypeError,KeyError): return jsonify(error='Ma’lumot xato'),400
+    c=apk_db(a[0])
+    try:
+        xa_delivery_schema(c)
+        c.execute('BEGIN IMMEDIATE')
+        if operation_id:
+            prev=c.execute('SELECT * FROM xa_delivery_events WHERE staff_id=? AND operation_id=?',(a[1],operation_id)).fetchone()
+            if prev:
+                if (prev['order_id'],prev['action'],prev['amount'],prev['reason'])!=(oid,action,amount,reason): return jsonify(error='Operation ID takrorlangan'),409
+                return jsonify(ok=True,replayed=True)
+        r=c.execute('SELECT * FROM orders WHERE id=?',(oid,)).fetchone()
+        if not xa_delivery_allowed(c,a[1],oid): return jsonify(error='Buyurtma biriktirilmagan'),403
+        if not r: return jsonify(error='Buyurtma biriktirilmagan'),403
+        if r['status']=='Yetkazildi' and action=='done':
+            prev=c.execute('SELECT amount FROM xa_delivery_receipts WHERE order_id=? AND staff_id=?',(oid,a[1])).fetchone()
+            if prev and prev[0]==amount: return jsonify(ok=True)
+        if r['status']!='Otgruzka': return jsonify(error='Status mos emas'),409
+        if operation_id:
+            try:
+                if float(d['expected_total'])!=float(r['total_sum']): return jsonify(error='Buyurtma summasi o‘zgargan. Yangilang.'),409
+            except (KeyError,ValueError,TypeError): return jsonify(error='Buyurtma summasi kerak'),400
+        c.execute('INSERT OR IGNORE INTO xa_delivery_assign(order_id,staff_id) VALUES(?,?)',(oid,a[1]))
+        if action=='failed':
+            c.execute('UPDATE xa_delivery_assign SET failure=? WHERE order_id=?',(reason,oid))
+        else:
+            paid=c.execute('SELECT COALESCE(SUM(amount),0) FROM order_payments WHERE order_id=?',(oid,)).fetchone()[0]
+            if amount>max(0,r['total_sum']-paid): raise ValueError('Ortiqcha to‘lov')
+            v6_change_status(c,oid,'Yetkazildi','APK ekspeditor '+str(a[1]))
+            now=datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+            if amount:
+                c.execute('UPDATE shops SET debt=COALESCE(debt,0)-? WHERE name=?',(amount,r['shop_name']))
+                c.execute('INSERT INTO order_payments(order_id,shop_name,amount,payment_date,actor,note) VALUES(?,?,?,?,?,?)',(oid,r['shop_name'],amount,now,a[2],'Ekspeditor APK'))
+                c.execute('INSERT INTO incomes(source,amount,date) VALUES(?,?,?)',(f'Buyurtma #{oid} — {r["shop_name"]} to‘lovi',amount,now))
+            c.execute('INSERT INTO xa_delivery_receipts VALUES(?,?,?)',(oid,a[1],amount))
+        c.execute('INSERT INTO xa_delivery_events VALUES(?,?,?,?,?,?,?,?,?)',(a[1],operation_id or uuid.uuid4().hex,oid,action,amount,reason,datetime.now(timezone(timedelta(hours=5))).isoformat(),r['shop_name'],r['total_sum']))
+        c.commit()
+        return jsonify(ok=True)
+    except ValueError as e: return jsonify(error=str(e)),409
+    finally: c.close()
+
+@app.post('/delivery/accounts')
+def xa_delivery_account():
+    tid=session.get('tenant_id')
+    if not tid or not session.get('logged_in') or session.get('role')!='admin' or not xa_delivery_enabled(tid): abort(403)
+    if not session.get('xa_delivery_csrf') or not hmac.compare_digest(session['xa_delivery_csrf'],request.form.get('csrf','')): abort(403)
+    c=apk_db(tid)
+    try:
+        xa_delivery_schema(c)
+        uid=int(request.form['uid'])
+        if not c.execute("SELECT 1 FROM users WHERE tg_id=? AND role='ekspeditor'",(uid,)).fetchone(): abort(404)
+        with c:
+            if request.form.get('action')=='delete': c.execute('DELETE FROM xa_delivery_accounts WHERE staff_id=?',(uid,))
+            else:
+                login=request.form.get('login','').strip(); pw=request.form.get('password','')
+                old=c.execute('SELECT pw FROM xa_delivery_accounts WHERE staff_id=?',(uid,)).fetchone()
+                if not 3<=len(login)<=80 or (pw and not 10<=len(pw)<=128) or (not pw and not old): abort(400)
+                areas=request.form.getlist('areas')
+                valid={r[0] for r in c.execute("SELECT DISTINCT COALESCE(NULLIF(territory,''),region,'') FROM shops")}
+                if any(x!='*' and (x not in valid or ',' in x) for x in areas): abort(400)
+                c.execute('UPDATE users SET territory=? WHERE tg_id=?',('*' if '*' in areas else ','.join(areas),uid))
+                c.execute('INSERT INTO xa_delivery_accounts VALUES(?,?,?) ON CONFLICT(staff_id) DO UPDATE SET login=excluded.login,pw=excluded.pw',(uid,login,generate_password_hash(pw) if pw else old[0]))
+    except (ValueError,KeyError,sqlite3.IntegrityError): return 'Hisob ma’lumotlarini tekshiring',400
+    finally: c.close()
+    return redirect('/workspace#tab-agents')
+
+@app.get('/product/<tid>/<int:pid>')
+def xa_product_public(tid,pid):
+    t=xa_tenant(tid)
+    if not xa_active(t) or 'catalog' not in xa_modules(t): abort(404)
+    c=apk_db(tid)
+    try:
+        p=c.execute('SELECT p.name,ci.description FROM products p JOIN catalog_items ci ON ci.product_id=p.id WHERE p.id=? AND ci.active=1 ORDER BY ci.id LIMIT 1',(pid,)).fetchone()
+        if not p: abort(404)
+        return xa_page('<section><h2>{{p.name}}</h2><p style="white-space:pre-wrap">{{p.description}}</p><p>{{company}}</p></section>',p=p,company=t['name'])
+    finally: c.close()
+
+@app.context_processor
+def xa_final_context():
+    if request.endpoint!='index' or not session.get('logged_in') or session.get('role')!='admin': return {}
+    tid=session.get('tenant_id'); t=xa_tenant(tid) if tid else None
+    if not xa_active(t): return {}
+    c=apk_db(tid)
+    try:
+        out={}; mods=xa_modules(t)
+        if xa_delivery_enabled(tid):
+            xa_delivery_schema(c)
+            out['xa_delivery_panel']=dict(areas=[r[0] for r in c.execute("SELECT DISTINCT COALESCE(NULLIF(territory,''),region,'') AS area FROM shops WHERE COALESCE(NULLIF(territory,''),region,'')<>'' ORDER BY area")],orders=c.execute("SELECT o.id,o.shop_name,d.staff_id,d.failure FROM orders o LEFT JOIN xa_delivery_assign d ON d.order_id=o.id WHERE o.status='Otgruzka' ORDER BY o.id").fetchall(),csrf=session.setdefault('xa_delivery_csrf',uuid.uuid4().hex),rows=c.execute("SELECT u.tg_id,u.name,u.territory,a.login FROM users u LEFT JOIN xa_delivery_accounts a ON a.staff_id=u.tg_id WHERE u.role='ekspeditor' ORDER BY u.name").fetchall())
+        if 'catalog' in mods:
+            out['xa_product_links']=[dict(id=r['id'],name=r['name'],url=url_for('xa_product_public',tid=tid,pid=r['id'],_external=True)) for r in c.execute('SELECT DISTINCT p.id,p.name FROM products p JOIN catalog_items ci ON ci.product_id=p.id WHERE ci.active=1 ORDER BY p.name')]
+        if 'reports' in mods:
+            day=datetime.now(timezone(timedelta(hours=5))).date().isoformat()
+            out['xa_insights']=dict(sales=c.execute("SELECT COALESCE(SUM(total_sum),0) FROM orders WHERE status='Yetkazildi' AND substr(date,1,10)=?",(day,)).fetchone()[0],low=c.execute('SELECT name,stock FROM products WHERE stock<=5 ORDER BY stock LIMIT 10').fetchall(),debts=c.execute('SELECT name,debt FROM shops WHERE debt>0 ORDER BY debt DESC LIMIT 5').fetchall())
+        return out
+    finally: c.close()
+
+
+@app.get('/delivery/api/version')
+def xa_delivery_version():
+    with get_platform_connection() as c:
+        import json
+        raw = _platform_setting_value(c, 'delivery_release_v1', '{}')
+        release = json.loads(raw)
+    response = jsonify(release)
+    response.headers['Cache-Control'] = 'no-store'
+    return response
+
+@app.route('/xa-sales/delivery-versions', methods=['GET','POST'])
+def xa_delivery_versions():
+    if not session.get('xa_owner'):
+        return redirect(url_for('xa_sales_login'))
+    import json
+    message = ''
+    with get_platform_connection() as c:
+        release = json.loads(_platform_setting_value(c, 'delivery_release_v1', '{}'))
+        if request.method == 'POST':
+            xa_pro_check = session.get('xa_delivery_release_csrf','')
+            if not xa_pro_check or not hmac.compare_digest(xa_pro_check, request.form.get('csrf','')):
+                return 'CSRF', 403
+            try:
+                version = int(request.form.get('version_code',''))
+                name = request.form.get('version_name','').strip()[:80]
+                url = request.form.get('url','').strip()
+                if version < 4 or version > 2100000000 or version < int(release.get('version_code',0)) or not name or not re.fullmatch(r'https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/releases/download/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\.apk',url):
+                    raise ValueError()
+                release = dict(version_code=version, version_name=name, url=url, notes=request.form.get('notes','')[:2000])
+                c.execute('INSERT INTO platform_settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',('delivery_release_v1',json.dumps(release)))
+                c.commit()
+                message = 'Versiya e’lon qilindi.'
+            except ValueError:
+                message = 'Versiya kodi va GitHub Releases APK manzilini tekshiring.'
+    return xa_page('''<a href="/xa-sales">← Boshqaruv</a><h2>Delivery APK versiyalari</h2><p>{{message}}</p><form method="post"><input type="hidden" name="csrf" value="{{csrf}}"><label>Version code<input name="version_code" type="number" min="4" required value="{{r.get('version_code',4)}}"></label><label>Versiya nomi<input name="version_name" required value="{{r.get('version_name','4.0')}}"></label><label>GitHub Releases APK URL<input name="url" type="url" required value="{{r.get('url','')}}"></label><label>Yangiliklar<textarea name="notes">{{r.get('notes','')}}</textarea></label><button>E’lon qilish</button></form>''',message=message,r=release,csrf=session.setdefault('xa_delivery_release_csrf',uuid.uuid4().hex))
+
+
+
+_xa_root_segments.update({'delivery', 'product'})
+
+
+# XA Control: tenant-scoped management dashboard and voluntary visit evidence.
+def xa_control_schema(c):
+    c.execute("CREATE TABLE IF NOT EXISTS xa_control_settings (id INTEGER PRIMARY KEY CHECK(id=1), enabled INTEGER NOT NULL DEFAULT 0)")
+    c.execute("INSERT OR IGNORE INTO xa_control_settings VALUES(1,0)")
+    c.execute("CREATE TABLE IF NOT EXISTS xa_shop_coords (shop_id INTEGER PRIMARY KEY, lat REAL NOT NULL, lon REAL NOT NULL)")
+    c.execute("CREATE TABLE IF NOT EXISTS xa_visit_evidence (agent_id INTEGER, shop_id INTEGER, day TEXT, agent_name TEXT, shop_name TEXT, lat REAL, lon REAL, accuracy REAL, distance REAL, reason TEXT, PRIMARY KEY(agent_id,shop_id,day))")
+    c.commit()
+
+def xa_record_gps(c,u,sh,d,day):
+    if not c.execute('SELECT enabled FROM xa_control_settings WHERE id=1').fetchone()[0]: return
+    try:
+        lat,lon,acc=map(float,(d['lat'],d['lon'],d['accuracy']))
+        if not (-90<=lat<=90 and -180<=lon<=180 and 0<=acc<=10000): return
+    except (KeyError,TypeError,ValueError): return
+    ref=c.execute('SELECT lat,lon FROM xa_shop_coords WHERE shop_id=?',(sh['id'],)).fetchone()
+    distance=None
+    if ref:
+        a,b,x,y=map(math.radians,(lat,lon,ref[0],ref[1]))
+        h=math.sin((a-x)/2)**2+math.cos(a)*math.cos(x)*math.sin((b-y)/2)**2
+        distance=12742000*math.asin(math.sqrt(min(1,max(0,h))))
+    c.execute('INSERT OR IGNORE INTO xa_visit_evidence VALUES(?,?,?,?,?,?,?,?,?,?)',(u['tg_id'],sh['id'],day,u['name'],sh['name'],lat,lon,acc,distance,str(d.get('reason',''))[:300]))
+
+@app.get('/apk/api/control-settings')
+def xa_control_settings_api():
+    auth=apk_auth()
+    if not auth: return jsonify(error='Qayta kiring'),401
+    c=apk_db(auth[0])
+    try:
+        xa_control_schema(c)
+        return jsonify(enabled=bool(c.execute('SELECT enabled FROM xa_control_settings WHERE id=1').fetchone()[0]))
+    finally: c.close()
+
+@app.route('/xa-control',methods=['GET','POST'])
+def xa_control():
+    tid=session.get('tenant_id'); t=xa_tenant(tid) if tid else None
+    if not session.get('logged_in') or session.get('role')!='admin' or not xa_active(t): abort(403)
+    mods=xa_modules(t); c=apk_db(tid)
+    try:
+        xa_control_schema(c)
+        csrf=session.setdefault('xa_control_csrf',uuid.uuid4().hex)
+        if request.method=='POST':
+            if not hmac.compare_digest(csrf,request.form.get('csrf','')) or not {'agents','clients'}.issubset(mods): abort(403)
+            if request.form.get('action')=='settings':
+                c.execute('UPDATE xa_control_settings SET enabled=? WHERE id=1',(int(request.form.get('enabled')=='1'),))
+            elif request.form.get('action')=='coords':
+                try:
+                    sid=int(request.form['shop']); lat=float(request.form['lat']); lon=float(request.form['lon'])
+                    if not (-90<=lat<=90 and -180<=lon<=180) or not c.execute('SELECT 1 FROM shops WHERE id=?',(sid,)).fetchone(): raise ValueError()
+                except (ValueError,KeyError): abort(400)
+                c.execute('INSERT OR REPLACE INTO xa_shop_coords VALUES(?,?,?)',(sid,lat,lon))
+            c.commit(); return redirect('/xa-control')
+        today=datetime.now(timezone(timedelta(hours=5))).date()
+        try:
+            start=datetime.strptime(request.args.get('start',today.replace(day=1).isoformat()),'%Y-%m-%d').date(); end=datetime.strptime(request.args.get('end',today.isoformat()),'%Y-%m-%d').date()
+            if not 0<=(end-start).days<=366: raise ValueError()
+        except ValueError: abort(400)
+        args=(start.isoformat(),end.isoformat()); cards=[]; tables=[]
+        def table(title,heads,sql,params=()): tables.append((title,heads,c.execute(sql,params).fetchall()))
+        if {'reports','orders'}.issubset(mods):
+            r=c.execute("SELECT COALESCE(SUM(total_sum),0),COALESCE(SUM(cost_total),0),COUNT(*),SUM(cost_total IS NULL) FROM orders WHERE status='Yetkazildi' AND substr(date,1,10) BETWEEN ? AND ?",args).fetchone()
+            cards.extend([('Yetkazilgan savdo',r[0]),('Tannarx',r[1]),('Yalpi foyda (taxminiy)',r[0]-r[1]),('Yetkazilgan buyurtmalar',r[2]),('Tannarxi yo‘q buyurtmalar',r[3] or 0)])
+            table('Agentlar savdosi',['Agent','Buyurtma','Summa'],"SELECT agent_name,COUNT(*),SUM(total_sum) FROM orders WHERE status='Yetkazildi' AND substr(date,1,10) BETWEEN ? AND ? GROUP BY agent_name ORDER BY 3 DESC",args)
+        if 'kassa' in mods:
+            inc=c.execute('SELECT COALESCE(SUM(amount),0) FROM incomes WHERE substr(date,1,10) BETWEEN ? AND ?',args).fetchone()[0]; exp=c.execute('SELECT COALESCE(SUM(amount),0) FROM expenses WHERE substr(date,1,10) BETWEEN ? AND ?',args).fetchone()[0]
+            cards.extend([('Kassa kirimi',inc),('Kassa chiqimi',exp),('Davr pul oqimi',inc-exp)])
+            table('Xarajatlar',['Sabab','Summa'],'SELECT reason,SUM(amount) FROM expenses WHERE substr(date,1,10) BETWEEN ? AND ? GROUP BY reason ORDER BY 2 DESC',args)
+        if 'clients' in mods:
+            cards.append(('Joriy qarzdorlik',c.execute('SELECT COALESCE(SUM(debt),0) FROM shops WHERE debt>0').fetchone()[0]))
+            table('Qarzdor do‘konlar',['Do‘kon','Qarz'],'SELECT name,debt FROM shops WHERE debt>0 ORDER BY debt DESC LIMIT 100')
+        if 'inventory' in mods:
+            table('Kam qoldiq (5 birlik yoki kam)',['Mahsulot','Qoldiq'],'SELECT name,stock FROM products WHERE stock<=5 ORDER BY stock')
+            table('Ombor harakatlari',['Mahsulot','Miqdor','Sabab','Sana'],'SELECT product_name,qty_change,reason,date FROM stock_movements WHERE substr(date,1,10) BETWEEN ? AND ? ORDER BY id DESC LIMIT 200',args)
+        if {'delivery','orders'}.issubset(mods):
+            table('Logistika holati (joriy)',['Status','Soni','Summa'],'SELECT status,COUNT(*),SUM(total_sum) FROM orders GROUP BY status')
+        gps={'agents','clients'}.issubset(mods)
+        evidence=c.execute('SELECT * FROM xa_visit_evidence WHERE day BETWEEN ? AND ? ORDER BY day DESC LIMIT 500',args).fetchall() if gps else []
+        shops=c.execute('SELECT id,name FROM shops ORDER BY name').fetchall() if gps else []
+        if gps: table('Qayd etilgan tashriflar',['Agent','Tashriflar'],'SELECT agent_name,COUNT(*) FROM shop_visits WHERE substr(visit_date,1,10) BETWEEN ? AND ? GROUP BY agent_name',args)
+        return xa_page(XA_CONTROL_HTML,cards=cards,tables=tables,gps=gps,evidence=evidence,shops=shops,csrf=csrf,enabled=c.execute('SELECT enabled FROM xa_control_settings WHERE id=1').fetchone()[0],start=args[0],end=args[1])
+    finally: c.close()
+
+XA_CONTROL_HTML = """<style>.xa-metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:14px}.xa-metric{background:#fff;border:1px solid #dce5ef;border-top:3px solid #b68a43;border-radius:14px;padding:18px}.xa-metric b{display:block;font-size:24px;margin-top:10px}.xa-metric small{color:#53657b}</style><section class="hero"><a style="color:white" href="/workspace">← Bosh panel</a><h1>Xoji Aka · Nazorat markazi</h1><p>GPS, moliya, ombor va logistika</p></section><form><input type="date" name="start" value="{{start}}"><input type="date" name="end" value="{{end}}"><button>Davrni tanlash</button></form><div class="xa-metrics">{% for name,value in cards %}<div class="xa-metric"><small>{{name}}</small><b>{{'{:,.0f}'.format(value)}}</b></div>{% endfor %}</div><p>Moliyaviy ko‘rsatkichlar buxgalteriya hisoboti emas. Savdo buyurtma sanasi bo‘yicha, kassa pul harakati sanasi bo‘yicha.</p>{% if gps %}<section><h2>GPS tashrif nazorati</h2><p>Faqat agent roziligi bilan tashrif paytida koordinata olinadi. Doimiy kuzatuv yo‘q.</p><form method="post"><input type="hidden" name="csrf" value="{{csrf}}"><input type="hidden" name="action" value="settings"><select name="enabled"><option value="0" {% if not enabled %}selected{% endif %}>O‘chiq</option><option value="1" {% if enabled %}selected{% endif %}>Yoqilgan</option></select><button>Saqlash</button></form><form method="post"><input type="hidden" name="csrf" value="{{csrf}}"><input type="hidden" name="action" value="coords"><select name="shop">{% for sh in shops %}<option value="{{sh.id}}">{{sh.name}}</option>{% endfor %}</select><input name="lat" type="number" step="any" placeholder="Latitude" required><input name="lon" type="number" step="any" placeholder="Longitude" required><button>Do‘kon koordinatasini saqlash</button></form><div class="scroll"><table><tr><th>Sana</th><th>Agent</th><th>Do‘kon</th><th>GPS holati</th><th>Sabab</th><th>Xarita</th></tr>{% for r in evidence %}<tr><td>{{r.day}}</td><td>{{r.agent_name}}</td><td>{{r.shop_name}}</td><td>{% if r.distance is none %}Etalon yo‘q{% elif r.accuracy>100 %}Aniqlik past{% elif r.distance-r.accuracy>200 %}Uzoqda{% else %}Yaqin yoki noaniq{% endif %}</td><td>{{r.reason}}</td><td><a rel="noreferrer" href="https://maps.google.com/?q={{r.lat}},{{r.lon}}">Ochish</a></td></tr>{% endfor %}</table></div></section>{% endif %}{% for title,heads,rows in tables %}<section><h2>{{title}}</h2><div class="scroll"><table><tr>{% for h in heads %}<th>{{h}}</th>{% endfor %}</tr>{% for r in rows %}<tr>{% for v in r %}<td>{{v if v is not none else '—'}}</td>{% endfor %}</tr>{% else %}<tr><td>Ma’lumot yo‘q</td></tr>{% endfor %}</table></div></section>{% endfor %}"""
+
+@app.after_request
+def xa_control_link(response):
+    if request.endpoint=='index' and session.get('logged_in') and session.get('role')=='admin' and response.mimetype=='text/html' and response.status_code==200:
+        html=response.get_data(as_text=True)
+        link='<a href="/xa-control" style="display:inline-block;background:#12243b;color:white;padding:12px 20px;border-radius:10px;margin:12px;text-decoration:none;border-bottom:3px solid #e6b968">Xoji Aka · Nazorat markazi</a>'
+        html=re.sub(r'(<body\b[^>]*>)',lambda m:m.group(1)+link,html,count=1,flags=re.I)
+        response.set_data(html)
+    return response
+
+_xa_root_segments.add('xa-control')
+_xa_root_segments.add('tg-shop-admin')
+
+
+def xa_category_schema(c):
+    c.execute('CREATE TABLE IF NOT EXISTS xa_agent_category_mode(agent_id INTEGER PRIMARY KEY)')
+    c.execute('CREATE TABLE IF NOT EXISTS xa_agent_categories(agent_id INTEGER, category TEXT, PRIMARY KEY(agent_id,category))')
+
+def xa_category_allowed(c,aid,category):
+    xa_category_schema(c)
+    if not c.execute('SELECT 1 FROM xa_agent_category_mode WHERE agent_id=?',(aid,)).fetchone(): return True
+    return bool(c.execute('SELECT 1 FROM xa_agent_categories WHERE agent_id=? AND category=?',(aid,(category or '').strip() or 'Boshqa')).fetchone())
+
+def xa_category_admin():
+    return session.get('logged_in') and session.get('role')=='admin' and session.get('tenant_id') and xa_active(xa_tenant(session['tenant_id'])) and 'agents' in xa_modules(xa_tenant(session['tenant_id']))
+
+@app.context_processor
+def xa_category_context():
+    if request.endpoint!='index' or not xa_category_admin(): return {'xa_category_panel':None}
+    c=get_db_connection()
+    try:
+        xa_category_schema(c); c.commit()
+        cats=sorted({(r[0] or '').strip() or 'Boshqa' for r in c.execute('SELECT DISTINCT category FROM products')})
+        agents=[]
+        for r in c.execute("SELECT tg_id,name FROM users WHERE role='agent' ORDER BY name"):
+            a=dict(r); a['all']=not c.execute('SELECT 1 FROM xa_agent_category_mode WHERE agent_id=?',(r['tg_id'],)).fetchone(); a['cats']=[x[0] for x in c.execute('SELECT category FROM xa_agent_categories WHERE agent_id=?',(r['tg_id'],))]; agents.append(a)
+        return {'xa_category_panel':dict(agents=agents,cats=cats,csrf=session.setdefault('xa_category_csrf',uuid.uuid4().hex))}
+    finally: c.close()
+
+@app.post('/agent-categories')
+def xa_category_save():
+    if not xa_category_admin() or not session.get('xa_category_csrf') or not hmac.compare_digest(session['xa_category_csrf'],request.form.get('csrf','')): abort(403)
+    aid=request.form.get('aid',type=int)
+    c=get_db_connection()
+    try:
+        with c:
+            xa_category_schema(c)
+            if not c.execute("SELECT 1 FROM users WHERE tg_id=? AND role='agent'",(aid,)).fetchone(): abort(404)
+            valid={(r[0] or '').strip() or 'Boshqa' for r in c.execute('SELECT DISTINCT category FROM products')}
+            cats=set(request.form.getlist('cats'))
+            if not cats.issubset(valid): abort(400)
+            c.execute('DELETE FROM xa_agent_categories WHERE agent_id=?',(aid,)); c.execute('DELETE FROM xa_agent_category_mode WHERE agent_id=?',(aid,))
+            if request.form.get('all')!='1':
+                c.execute('INSERT INTO xa_agent_category_mode VALUES(?)',(aid,)); c.executemany('INSERT INTO xa_agent_categories VALUES(?,?)',[(aid,x) for x in cats])
+    finally: c.close()
+    return redirect('/workspace#tab-agents')
+
+_xa_root_segments.add('agent-categories')
+
+_xoji_bot_lock=threading.Lock()
+
+@app.post('/telegram-webhook')
+def xoji_telegram_webhook():
+    try: secret=_xoji_webhook_secret()
+    except RuntimeError: return 'Webhook not configured',503
+    if not hmac.compare_digest(secret,request.headers.get('X-Telegram-Bot-Api-Secret-Token','')):
+        return 'Forbidden',403
+    row=_tenant_telegram_row(XOJI_TENANT)
+    if not row or not row['enabled']: return 'Disabled',403
+    try:
+        update=telebot.types.Update.de_json(request.get_data(as_text=True))
+        with _xoji_bot_lock:
+            real=_tenant_bots.get(XOJI_TENANT)
+            if real is None:
+                real=telebot.TeleBot(_decrypt_bot_token(row['bot_token_enc']),threaded=False)
+                _register_tenant_bot_handlers(real,XOJI_TENANT)
+                _tenant_bots[XOJI_TENANT]=real
+            real.process_new_updates([update])
+        return 'OK'
+    except Exception:
+        app.logger.exception('Webhook processing failed')
+        return 'Failed',500
+
+@app.route('/scheduled-tasks/<key>',methods=['GET','POST'])
+def xoji_scheduled_tasks(key):
+    secret=os.environ.get('TASK_SECRET','')
+    if not secret or len(secret)<32 or not hmac.compare_digest(secret,key): return 'Forbidden',403
     import fcntl
-
-    with open(DB_NAME + '.tasks.lock', 'a') as lock:
+    with open(os.path.join(DATA_DIR,'tasks.lock'),'a') as lock:
+        try: fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError: return 'Busy',200
+        # Persist notification queue before/after sending, then backup changed DBs.
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return 'Busy', 200
+            row=_tenant_telegram_row(XOJI_TENANT)
+            if row and row['enabled']: _v8_process_notifications(XOJI_TENANT)
+        except Exception: app.logger.exception('Notification cycle failed')
+        ok=create_database_backup()
+        return ('OK',200) if ok else ('Backup unavailable',503)
 
-        try:
-            run_scheduled_notifications()
-        except Exception as error:
-            app.logger.warning(
-                'Scheduled notifications error: %s',
-                type(error).__name__
-            )
+_xa_root_segments.update({'telegram-webhook','scheduled-tasks','delivery','product'})
 
-        if create_database_backup():
-            return 'OK', 200
+initialize_xa_sales_storage()
+_v8_health['startup']='OK'
 
-        return 'Backup failed', 503
-
-
-if __name__ == '__main__':
-    # Avval bulutdagi DB (agar mavjud bo‘lsa) tiklanadi, keyin jadvallar yangilanadi.
-    restore_database_from_cloud()
-    init_web_db()
-    create_database_backup()
-    threading.Thread(target=backup_scheduler, daemon=True, name='db-cloud-backup').start()
-
-    if not ADMIN_PASSWORD:
-        print("DIQQAT: ADMIN_PASSWORD Render Environment’da sozlanmagan. Admin login yopiq qoladi.")
-    if not os.environ.get('FLASK_SECRET_KEY'):
-        print('DIQQAT: FLASK_SECRET_KEY Render Environment’da sozlanmagan; doimiy kalit kiriting.')
-
-    if BOT_TOKEN and ':' in BOT_TOKEN and 'PLACEHOLDER' not in BOT_TOKEN:
-        bot_thread = threading.Thread(target=run_bot, daemon=True)
-        bot_thread.start()
-        threading.Thread(target=run_visit_reminders, daemon=True).start()
-        threading.Thread(target=run_daily_business_reports, daemon=True).start()
-    else:
-        print('DIQQAT: BOT_TOKEN sozlanmagan. Web-panel ishlaydi, Telegram bot polling ishga tushmaydi.')
-
-    port = int(os.environ.get('PORT', 5000))
-    app.run(host='0.0.0.0', port=port, debug=False)
+if __name__=='__main__':
+    app.run(host='0.0.0.0',port=int(os.environ.get('PORT','5000')),debug=False)

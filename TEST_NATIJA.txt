@@ -1,0 +1,16 @@
+XOJI AKA KLON - tekshiruv
+PASS - Python app.py, xoji_migration.py, wsgi.py sintaksisi.
+PASS - Eski Xoji Aka arxivining haqiqiy SQLite sxemasi asosida yaratilgan sinov
+       bazasi yangi tenantga ko'chdi. Qarz, buyurtma summasi, mahsulot qoldig'i
+       va mavjud jadvallar saqlandi. Manba DB baytlari o'zgarmadi.
+PASS - Ikkinchi ishga tushirish mavjud DB ustidan yozmadi.
+PASS - V2 biznes hash: dastlab 3 DB; qayta tekshiruv 0; audit_log o'zgarsa 0;
+       sqlite_sequence o'zgarsa 0; haqiqiy ma'lumot yoki sxema o'zgarsa faqat tegishli DB yuklanadi. Soxta HTTP sinovi.
+PASS - Android manifest/drawable XML va GitHub Actions YAML parse tekshiruvi.
+PASS - Android barcha Java fayllarida uz.xojiaka package, eski Render domeni yo'q.
+PASS - Arxivda jonli DB, env parollar, signing key yo'q.
+
+CHEKLOV: Flask, Telegram va ImageKit kutubxonalarini sinov muhitida o'rnatib
+bo'lmadi. To'liq web import, haqiqiy Flask endpointlari, Telegram webhook,
+Supabase real HTTP, APK Gradle kompilyatsiya va telefon sinovlari o'tkazilmadi.
+Jonli ishlab turgan Xoji Aka DB fayli berilmagan; ko'chirishdan oldin tekshiring.

@@ -1,7 +1,10 @@
-pyTelegramBotApi==4.14.0
 Flask==3.0.2
+pyTelegramBotApi==4.14.0
 openpyxl==3.1.2
-Flask
-gunicorn
 pandas
 imagekitio
+cryptography>=42.0.0
+Pillow>=12.0,<13
+python-dotenv>=1.0,<2
+requests
+gunicorn
