@@ -58,9 +58,9 @@ jobs:
           gradle -p "$PROJECT" :app:assembleRelease :admin:assembleRelease :delivery:assembleRelease
 
           mkdir -p dist
-          cp "$PROJECT/app/build/outputs/apk/release/app-release.apk" dist/XOJI-AKA-Agent.apk
-          cp "$PROJECT/admin/build/outputs/apk/release/admin-release.apk" dist/XOJI-AKA-Admin.apk
-          cp "$PROJECT/delivery/build/outputs/apk/release/delivery-release.apk" dist/XOJI-AKA-Ekspeditor.apk
+             cp "$PROJECT/app/build/outputs/apk/release/app-release.apk" dist/XA-Agent.apk
+             cp "$PROJECT/admin/build/outputs/apk/release/admin-release.apk" dist/XA-Admin.apk
+             cp "$PROJECT/delivery/build/outputs/apk/release/delivery-release.apk" dist/XA-Ekspeditor.apk
 
       - name: Upload APKs
         uses: actions/upload-artifact@v4
