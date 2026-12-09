@@ -1630,8 +1630,11 @@ def start_command(message):
     )
 
 
-def apk_shared_salary(conn, agent_name):
-    agent_orders = conn.execute("SELECT items_text, total_sum FROM orders WHERE agent_name = ? AND status != 'Bekor'", (agent_name,)).fetchall()
+def apk_shared_salary(conn, agent_name, month=None):
+    if month:
+        agent_orders = conn.execute("SELECT items_text, total_sum FROM orders WHERE agent_name = ? AND status != 'Bekor' AND substr(date,1,7)=?", (agent_name,month)).fetchall()
+    else:
+        agent_orders = conn.execute("SELECT items_text, total_sum FROM orders WHERE agent_name = ? AND status != 'Bekor'", (agent_name,)).fetchall()
     calculated_salary = 0
     for ao in agent_orders:
         for line in ao['items_text'].split('\n'):
@@ -1650,7 +1653,10 @@ def apk_shared_salary(conn, agent_name):
                 except:
                     pass
     
-    adv_res = conn.execute("SELECT SUM(amount) as s FROM advances WHERE worker_name = ?", (agent_name,)).fetchone()
+    if month:
+        adv_res = conn.execute("SELECT SUM(amount) as s FROM advances WHERE worker_name = ? AND substr(date,1,7)=?", (agent_name,month)).fetchone()
+    else:
+        adv_res = conn.execute("SELECT SUM(amount) as s FROM advances WHERE worker_name = ?", (agent_name,)).fetchone()
     total_adv = adv_res['s'] if adv_res and adv_res['s'] else 0
     final_salary = calculated_salary - total_adv
     return dict(earned=calculated_salary, advances=total_adv, balance=final_salary)
@@ -1668,6 +1674,8 @@ def agent_salary_report_bot(message):
     
     salary = apk_shared_salary(conn, agent_name)
     calculated_salary, total_adv, final_salary = salary['earned'], salary['advances'], salary['balance']
+    monthly = xa_pay_monthly(conn,tg_id,xa_kpi_month())
+    conn.commit()
     conn.close()
     
     text = (
@@ -1677,6 +1685,19 @@ def agent_salary_report_bot(message):
         f"📤 Olingan avanslar: **{total_adv:,.0f} so'm**\n"
         f"💵 **Yakuniy oylik (Qoldiq): {final_salary:,.0f} so'm**"
     )
+    if monthly:
+        if monthly['duplicate']:
+            text = 'Bir xil ismli agentlar mavjud. Oylik hisobini ajratish uchun administratorga murojaat qiling.'
+        else:
+            text = (f"📊 Oylik: {monthly['month']}\n"
+                    f"Foiz: {monthly['commission']:,.0f} so‘m\n"
+                    f"Qo‘shimcha oylik: {monthly['fixed']:,.0f} so‘m\n"
+                    f"KPI mukofoti: {monthly['kpi']:,.0f} so‘m\n"
+                    f"Bir martalik mukofot: {monthly['manual_bonus']:,.0f} so‘m\n"
+                    f"Avans: {monthly['advances']:,.0f} so‘m\n"
+                    f"Qoldiq: {monthly['balance']:,.0f} so‘m")
+        bot.send_message(message.chat.id, text)
+        return
     bot.send_message(message.chat.id, text, parse_mode="Markdown")
 
 
@@ -3036,7 +3057,10 @@ def update_shop(shop_id):
 
 @app.route('/update_product/<int:prod_id>', methods=['POST'])
 def update_product(prod_id):
-  name = request.form.get('name', '').strip()
+  # XOJI_PRICE_ONLY_V1
+  raw_name = request.form.get('name', '')
+  name = raw_name.strip()
+  price_only = request.form.get('save_mode') == 'prices'
   category = request.form.get('category', 'Boshqa').strip() or 'Boshqa'
   stock = safe_number(request.form.get('stock', 0), minimum=0)
   cost_price = safe_number(request.form.get('cost_price', 0), minimum=0)
@@ -3044,13 +3068,29 @@ def update_product(prod_id):
   chakana_price = safe_number(request.form.get('chakana_price', optom_price), minimum=0)
   agent_percent = safe_number(request.form.get('agent_percent', 5), minimum=0, maximum=100)
 
-  if not name:
+  if not price_only and not name:
     return 'Mahsulot nomini kiriting.', 400
   conn = get_db_connection()
   try:
+    if not conn.in_transaction: conn.execute('BEGIN IMMEDIATE')
     old_product = conn.execute('SELECT * FROM products WHERE id=?',(prod_id,)).fetchone()
     if not old_product:
       conn.close(); return 'Mahsulot topilmadi.',404
+    if price_only:
+      import math
+      try:
+        prices = [float(request.form[k]) for k in ('cost_price','optom_price','chakana_price')]
+        if not all(math.isfinite(v) and v >= 0 for v in prices): raise ValueError()
+      except (KeyError, ValueError, TypeError):
+        return 'Narxlarni to‘g‘ri kiriting.', 400
+      conn.execute('UPDATE products SET cost_price=?, optom_price=?, chakana_price=? WHERE id=?', (*prices, prod_id))
+      log_audit(conn, 'Mahsulot narxlari tahrirlandi', 'product', prod_id, str(prices))
+      conn.commit()
+      return redirect(url_for('index')+'#tab-inventory')
+    if name == str(old_product['name']).strip():
+      name = old_product['name']
+    elif conn.execute('SELECT 1 FROM products WHERE id<>? AND lower(trim(name))=lower(trim(?))', (prod_id,name)).fetchone():
+      return 'Bu nomdagi mahsulot mavjud. Faqat narxlarni saqlash tugmasidan foydalaning.', 409
     conn.execute(
         'UPDATE products SET name = ?, category = ?, stock = ?, cost_price ='
         ' ?, optom_price = ?, chakana_price = ?, agent_percent = ? WHERE id = ?',
@@ -3070,10 +3110,10 @@ def update_product(prod_id):
   except Exception as e:
     conn.rollback()
     print('Mahsulotni tahrirlash xatosi:', e)
-    conn.close()
     return 'Mahsulotni saqlashda xato yuz berdi. O‘zgarishlar saqlanmadi.', 500
-  conn.close()
-  return redirect(url_for('index'))
+  finally:
+    conn.close()
+  return redirect(url_for('index')+'#tab-inventory')
 
 
 @app.route('/adjust_stock_web', methods=['POST'])
@@ -3366,7 +3406,7 @@ def update_agent(tg_id):
         new_id = (m+1) if m is not None else 8000000000000000000
     if new_id != tg_id:
       if conn.execute('SELECT 1 FROM users WHERE tg_id=?',(new_id,)).fetchone(): raise ValueError('Telegram ID boshqa xodimga biriktirilgan')
-      for table,col in [('xa_agent_categories','agent_id'),('xa_agent_category_mode','agent_id'),('apk_accounts','agent_id'),('apk_orders','agent_id'),('staff_locations','tg_id')]:
+      for table,col in [('xa_pay_rates','agent_id'),('xa_pay_awards','agent_id'),('xa_pay_goal_rewards','agent_id'),('agent_kpi','agent_id'),('xa_agent_categories','agent_id'),('xa_agent_category_mode','agent_id'),('apk_accounts','agent_id'),('apk_orders','agent_id'),('staff_locations','tg_id')]:
         if conn.execute('SELECT 1 FROM sqlite_master WHERE type=\'table\' AND name=?',(table,)).fetchone():
           conn.execute(f'UPDATE {table} SET {col}=? WHERE {col}=?',(new_id,tg_id))
     conn.execute('UPDATE users SET tg_id=?,name=?,phone=?,role=?,territory=?,salary_percent=? WHERE tg_id=?',(new_id,name,phone,role,territory,salary_percent,tg_id))
@@ -4236,7 +4276,7 @@ def save_pending_user(message, name):
 
 
 def xa_move_agent_id(conn, old_id, new_id):
-  for table,col in [('apk_accounts','agent_id'),('apk_orders','agent_id'),('staff_locations','tg_id'),('agent_kpi','agent_id'),('xa_visit_evidence','agent_id'),('xa_delivery_accounts','staff_id'),('xa_delivery_assign','staff_id'),('xa_delivery_receipts','staff_id'),('xa_delivery_events','staff_id')]:
+  for table,col in [('apk_accounts','agent_id'),('apk_orders','agent_id'),('staff_locations','tg_id'),('agent_kpi','agent_id'),('xa_pay_rates','agent_id'),('xa_pay_awards','agent_id'),('xa_pay_goal_rewards','agent_id'),('xa_visit_evidence','agent_id'),('xa_delivery_accounts','staff_id'),('xa_delivery_assign','staff_id'),('xa_delivery_receipts','staff_id'),('xa_delivery_events','staff_id')]:
     if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
       conn.execute(f'UPDATE {table} SET {col}=? WHERE {col}=?', (new_id,old_id))
   conn.execute('CREATE TABLE IF NOT EXISTS xa_agent_id_alias(old_id INTEGER PRIMARY KEY,new_id INTEGER NOT NULL)')
@@ -4860,6 +4900,50 @@ document.addEventListener('DOMContentLoaded',()=>{const m=sessionStorage.getItem
 {% for field,label in [('sales_target','Savdo rejasi'),('akb_target','AKB rejasi'),('visit_target','Tashrif rejasi'),('bonus','Bonus summasi')] %}<label class="form-label">{{label}}</label><input class="form-control mb-2" type="number" min="0" step="1" required name="{{field}}" value="{{(k.targets[loop.index0] if loop.index0<3 else k.bonus)|int}}">{% endfor %}<button class="btn btn-success w-100">Saqlash</button></form></details></div></div>{% else %}<p>Agentlar mavjud emas.</p>{% endfor %}</div></details>
 {% endif %}
 <form action="/excel-center/agents" method="post" enctype="multipart/form-data" class="xa-inline-import d-flex flex-wrap gap-2 align-items-center mb-2"><input type="hidden" name="csrf" value="{{ xa_inline_csrf }}"><input type="hidden" name="apply" value="1"><input type="hidden" name="correction_reason" value="Excel import"><input type="file" name="file" accept=".xlsx" required class="form-control form-control-sm" style="max-width:280px"><button class="btn btn-sm btn-success">Agent import</button><a class="btn btn-sm btn-outline-secondary" href="/excel-center/agents?download=template">Excel namuna</a><a class="btn btn-sm btn-outline-secondary" href="/excel-center/agents?download=export">Eksport</a><span class="xa-result small" role="status"></span></form>
+{% if xa_pay_panel %}
+<details class="card-glass p-3 mb-3" open>
+<summary class="fw-bold">💰 Agentlar oyligi va mukofotlari</summary>
+<form method="get" action="/workspace#tab-agents" class="d-flex gap-2 my-3">
+<input class="form-control" type="month" name="kpi_month" value="{{xa_pay_panel.month}}" required><button class="btn btn-success">Oyni ko‘rish</button></form>
+{% if xa_pay_panel.message %}<div class="alert alert-info">{{xa_pay_panel.message}}</div>{% endif %}
+<small>Foiz oyligi va avans tanlangan oy bo‘yicha. Doimiy qo‘shimcha oylik tanlangan oydan keyingi oylarga ham amal qiladi (0 yozib to‘xtatiladi). KPI uchun yuqoridagi rejalardan foydalaniladi; barcha reja bonusi va alohida reja bonuslari ikkalasi ham belgilansa qo‘shiladi. Bu hisob-kitob kassa chiqimini avtomatik yaratmaydi.</small>
+{% for p in xa_pay_panel.rows %}
+<details class="border rounded-3 p-3 mt-3" open>
+<summary class="fw-bold">{{p.name}} — {{xa_pay_panel.month}}</summary>
+{% if p.duplicate %}<div class="alert alert-warning">Bir xil ismli agentlar bor. Savdo foizi, avans va KPI hisobini ajratib bo‘lmaydi. Ismlarni farqlang; yakuniy qoldiq hisoblanmadi.</div>{% endif %}
+<div class="table-responsive"><table class="table table-sm mt-3">
+<tr><td>Foiz oyligi</td><td>{{'{:,.0f}'.format(p.commission)}}</td></tr>
+<tr><td>Doimiy qo‘shimcha oylik</td><td>{{'{:,.0f}'.format(p.fixed)}}</td></tr>
+<tr><td>Barcha KPI rejalari bonusi</td><td>{{'{:,.0f}'.format(p.combined_kpi)}}</td></tr>
+<tr><td>Savdo rejasi / AKB / tashrif bonuslari</td><td>{{'{:,.0f}'.format(p.goal_earned|sum)}}</td></tr>
+<tr><td>Bir martalik mukofotlar</td><td>{{'{:,.0f}'.format(p.manual_bonus)}}</td></tr>
+<tr><td>Olingan avanslar</td><td>{{'{:,.0f}'.format(p.advances)}}</td></tr>
+<tr class="fw-bold text-success"><td>To‘lanadigan oylik qoldig‘i</td><td>{% if p.balance is not none %}{{'{:,.0f}'.format(p.balance)}} so‘m{% else %}—{% endif %}</td></tr>
+</table></div>
+<div class="row g-3">
+<div class="col-md-4">
+<form method="post" action="/agents/pay/save" class="border rounded p-2">
+<input type="hidden" name="csrf" value="{{xa_pay_panel.csrf}}"><input type="hidden" name="agent_id" value="{{p.agent_id}}"><input type="hidden" name="month" value="{{xa_pay_panel.month}}"><input type="hidden" name="action" value="fixed">
+<label class="fw-bold">Doimiy qo‘shimcha oylik</label>
+<input class="form-control my-2" type="number" name="amount" min="0" max="1000000000000" step="1" value="{{p.fixed}}" required>
+<small>Amaldagi boshlanish oyi: {{p.fixed_since or 'Belgilanmagan'}}</small><button class="btn btn-success w-100 mt-2">Saqlash</button></form></div>
+<div class="col-md-4">
+<form method="post" action="/agents/pay/save" class="border rounded p-2">
+<input type="hidden" name="csrf" value="{{xa_pay_panel.csrf}}"><input type="hidden" name="agent_id" value="{{p.agent_id}}"><input type="hidden" name="month" value="{{xa_pay_panel.month}}"><input type="hidden" name="action" value="goals">
+<label class="fw-bold">Alohida KPI mukofotlari</label>
+{% for key,label in [('sales','Savdo rejasi'),('akb','AKB rejasi'),('visits','Tashrif rejasi')] %}<label class="form-label mt-1">{{label}}</label><input class="form-control" type="number" min="0" max="1000000000000" step="1" name="{{key}}" value="{{p.goal_amounts[loop.index0]}}" required>{% endfor %}
+<button class="btn btn-success w-100 mt-2">Saqlash</button></form></div>
+<div class="col-md-4">
+<form method="post" action="/agents/pay/save" class="border rounded p-2">
+<input type="hidden" name="csrf" value="{{xa_pay_panel.csrf}}"><input type="hidden" name="agent_id" value="{{p.agent_id}}"><input type="hidden" name="month" value="{{xa_pay_panel.month}}"><input type="hidden" name="action" value="award"><input type="hidden" name="request_id" value="{{p.request_id}}">
+<label class="fw-bold">Bir martalik mukofot</label><input class="form-control my-2" type="date" name="award_date" value="{{xa_pay_panel.month}}-01" required><input type="number" class="form-control my-2" name="amount" min="1" max="1000000000000" step="1" placeholder="Summa (so‘m)" required><input class="form-control my-2" name="reason" maxlength="250" placeholder="Mukofot sababi" required><button class="btn btn-success w-100">Mukofot qo‘shish</button></form></div>
+</div>
+{% if p.bonus_items %}<h6 class="mt-3">Mukofotlar tarixi</h6>{% for award in p.bonus_items %}<div class="border-bottom py-2">{{award.award_date}} · {{'{:,.0f}'.format(award.amount)}} so‘m · {{award.reason}} {% if award.voided %}<span class="badge bg-secondary">Bekor qilingan</span>{% else %}<form method="post" action="/agents/pay/save" class="d-inline"><input type="hidden" name="csrf" value="{{xa_pay_panel.csrf}}"><input type="hidden" name="agent_id" value="{{p.agent_id}}"><input type="hidden" name="month" value="{{xa_pay_panel.month}}"><input type="hidden" name="action" value="void"><input type="hidden" name="award_id" value="{{award.id}}"><button class="btn btn-sm btn-outline-danger" onclick="return confirm('Mukofot bekor qilinsinmi?')">Bekor qilish</button></form>{% endif %}</div>{% endfor %}{% endif %}
+</details>
+{% else %}<p>Agentlar mavjud emas.</p>{% endfor %}
+</details>
+{% endif %}
+
                     {% if apk_panel %}
                     <div class="card-glass p-4 mb-3">
                       <h5 class="fw-bold">📱 APK agent hisoblari</h5>
@@ -4872,7 +4956,7 @@ document.addEventListener('DOMContentLoaded',()=>{const m=sessionStorage.getItem
                           <input type="hidden" name="csrf" value="{{ apk_panel.csrf }}"><input type="hidden" name="agent" value="{{ a.tg_id }}">
                           <div class="col-md-3"><input class="form-control" name="login" id="apk-login-{{ a.tg_id }}" value="{{ a.login or '' }}" placeholder="Login" maxlength="100"></div>
                           <div class="col-md-2">{% if a.login %}<span class="badge bg-success">Faol</span>{% else %}<span class="badge bg-secondary">Faol emas</span>{% endif %}</div>
-                          <div class="col-md-3"><input class="form-control" name="password" type="password" minlength="8" placeholder="Yangi parol" autocomplete="new-password"></div>
+                          <div class="col-md-3"><input class="form-control" name="password" type="password" minlength="8" maxlength="256" placeholder="Yangi parol (kamida 8 belgi)" autocomplete="new-password"></div>
                           <div class="col-md-4"><button class="btn btn-primary btn-sm" name="action" value="save">Saqlash / parol yangilash</button> {% if a.login %}<button class="btn btn-outline-danger btn-sm" name="action" value="block" formnovalidate onclick="return confirm('APK hisobi bloklansinmi?')">Bloklash</button>{% endif %}</div>
                         </form></td></tr>{% else %}<tr><td colspan="4">Avval agent qo‘shing.</td></tr>{% endfor %}
                       </tbody></table></div><small>Parol kamida 8 belgi. Bloklangan hisobni yangi login va parol bilan qayta faollashtirish mumkin. Bloklash Telegram hisobiga ta’sir qilmaydi.</small>
@@ -4911,7 +4995,7 @@ document.addEventListener('DOMContentLoaded',()=>{const m=sessionStorage.getItem
                                 <h5 class="fw-bold mb-3"><i class="bi bi-people-fill me-2 text-primary"></i>Xodimlar Nazorati va Oyliklar</h5>
                                 <div class="table-responsive">
                                     <table class="table table-custom table-hover align-middle">
-                                        <thead><tr><th>F.I.O</th><th>Roli / Territoriya</th><th>Olingan Avans</th><th>Hisoblangan Oylik (+ / -)</th><th>Amallar</th></tr></thead>
+                                        <thead><tr><th>F.I.O</th><th>Roli / Territoriya</th><th>Olingan Avans</th><th>Barcha davr oylik balansi (+ / -)</th><th>Amallar</th></tr></thead>
                                         <tbody>
                                             {% for a in agents_salary_data %}
                                             <tr>
@@ -4920,7 +5004,7 @@ document.addEventListener('DOMContentLoaded',()=>{const m=sessionStorage.getItem
                                                 <td><b class="text-danger">{{ "{:,.0f}".format(a['advance_sum']) }} so'm</b></td>
                                                 <td>
                                                     <b class="text-success">{{ "{:,.0f}".format(a['calculated_salary']) }} so'm</b><br>
-                                                    <small class="text-muted">Yakuniy (+/-): <b>{{ "{:,.0f}".format(a['final_salary']) }} so'm</b></small>
+                                                    <small class="text-muted">Oylik qoldig‘i (+/-): <b>{{ "{:,.0f}".format(a['final_salary']) }} so'm</b></small>
                                                 </td>
                                                 <td>
                                                     <button type="button" class="btn btn-sm btn-outline-primary py-0 px-2 me-1" onclick='openEditAgentModal({{ a["tg_id"]|string|tojson }}, {{ a["name"]|tojson }}, {{ a["phone"]|tojson }}, {{ a["role"]|tojson }}, {{ a["territory"]|tojson }}, {{ a["salary_percent"]|tojson }}, {{ a["can_add_shop"]|default(0)|int }})'><i class="bi bi-pencil"></i> Tahrir</button>
@@ -5191,7 +5275,7 @@ function v6CashTotal(){let a=0,b=0,c=0,n=0;v6CashBoxes().filter(x=>x.checked).fo
                     <div class="mb-3"><label class="form-label small fw-bold">Chakana narx:</label><input type="number" step="any" name="chakana_price" id="edit_prod_chakana" class="form-control" required></div>
                     <div class="mb-3"><label class="form-label small fw-bold">Agent Foizi (%):</label><input type="number" step="any" name="agent_percent" id="edit_prod_percent" class="form-control" required></div>
                 </div>
-                <div class="modal-footer"><button type="submit" class="btn btn-primary btn-sm">Saqlash</button></div>
+                <div class="modal-footer"><button type="submit" name="save_mode" value="prices" class="btn btn-success btn-sm" formnovalidate>Faqat narxlarni saqlash</button> <button type="submit" name="save_mode" value="all" class="btn btn-primary btn-sm">Barchasini saqlash</button></div>
             </form>
         </div>
     </div>
@@ -5531,6 +5615,10 @@ function addEditModalRow(selectedProd = '', qtyVal = '1') {
 </html>
 """
 
+# XA_NAVIGATION_V1_UI_ONLY
+_XA_NAVIGATION_V1 = '<style>\n/* XA NAVIGATION V1 - all business data remains in the original DOM. */\n.xa-nav-hidden{display:none!important}\n.xa-nav-wide{flex:0 0 100%!important;width:100%!important;max-width:100%!important}\n.xa-nav-toolbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;background:#fff;border:1px solid #dce5ef;border-radius:14px;padding:12px 15px;margin:0 0 18px;color:#243b55}\n.xa-nav-toolbar strong{font-size:14px;margin-right:5px}\n.xa-nav-chip{font:inherit;font-size:13px;border:1px solid #dce5ef;border-radius:8px;padding:7px 11px;background:#fff;color:#27425e;text-decoration:none;cursor:pointer;white-space:normal}\n.xa-nav-chip:hover,.xa-nav-chip:focus-visible{border-color:#2563eb;color:#1746a5}\n.xa-nav-chip[aria-current="page"]{background:#e9f1ff;border-color:#2563eb;color:#1746a5;font-weight:650}\n.xa-nav-flyout{position:fixed;z-index:1085;min-width:225px;max-width:min(290px,calc(100vw - 16px));max-height:calc(100dvh - 16px);overflow:auto;background:#fff;color:#18314d;border:1px solid #dce5ef;border-radius:12px;padding:8px;box-shadow:0 12px 36px #11243b30}\n.xa-nav-flyout[hidden]{display:none!important}\n.xa-nav-flyout .xa-nav-heading{font-size:12px;font-weight:700;color:#64748b;padding:6px 10px;text-transform:uppercase;letter-spacing:.04em}\n.xa-nav-flyout .xa-nav-chip{display:block;width:100%;text-align:left;border:0;margin:2px 0;padding:10px;border-radius:7px;white-space:normal}\n.xa-nav-flyout .xa-nav-chip:hover,.xa-nav-flyout .xa-nav-chip:focus-visible{background:#edf4ff}\n.xa-nav-arrow{margin-left:auto;font-size:13px;opacity:.7}\n.sidebar .xa-nav-staff{cursor:pointer}.sidebar.xa-nav-staff-active [data-bs-target="#tab-agents"].active{background:transparent;color:#d0dcea;box-shadow:none}\n.sidebar .xa-nav-staff.xa-nav-selected{background:#304d6b;color:white;box-shadow:inset 3px 0 #e6b968}\n@media(max-width:768px){.xa-nav-toolbar{padding:10px;gap:6px}.xa-nav-toolbar strong{width:100%}.xa-nav-chip{font-size:12px}.xa-nav-arrow{margin-left:0}.xa-nav-flyout{min-width:210px;max-height:65vh}}\n@media print{.xa-nav-toolbar,.xa-nav-flyout{display:none!important}}\n</style>\n<script>\n(function(){\n\'use strict\';\nif(window.__xaNavigationV1)return;\nwindow.__xaNavigationV1=true;\nconst q=(r,s)=>r.querySelector(s), qa=(r,s)=>Array.from(r.querySelectorAll(s));\nconst norm=s=>String(s||\'\').toLowerCase().replace(/[‘’ʻʼ`]/g,"\'").replace(/\\s+/g,\' \').trim();\nconst heading=e=>norm((e.matches(\'h1,h2,h3,h4,h5,h6,summary\')?e:q(e,\'h1,h2,h3,h4,h5,h6,summary\'))?.textContent||e.textContent);\nconst action=(e,s)=>e.matches(\'form[action^="\'+s+\'"]\')||!!q(e,\'form[action^="\'+s+\'"]\');\nconst groups={\n dashboard:[[\'overview\',\'Umumiy ko‘rsatkichlar\'],[\'alerts\',\'Ogohlantirishlar\'],[\'agents\',\'Agentlar ko‘rsatkichlari\'],[\'sales\',\'Bugungi savdo\'],[\'categories\',\'Kategoriyalar hisoboti\']],\n orders:[[\'list\',\'Buyurtmalar ro‘yxati\'],[\'new\',\'Yangi buyurtma\'],[\'delivery\',\'Yetkazish marshruti\']],\n inventory:[[\'stock\',\'Qoldiq va narxlar\'],[\'receive\',\'Kirim qilish\'],[\'history\',\'Kirim tarixi\'],[\'control\',\'Sklad nazorati\'],[\'returns\',\'Vozvrat va brak\'],[\'production\',\'Ishlab chiqarish rejasi\'],[\'import\',\'Excel import\']],\n clients:[[\'list\',\'Do‘konlar ro‘yxati / qarz\'],[\'new\',\'Yangi do‘kon\'],[\'crm\',\'CRM va tashriflar\'],[\'telegram\',\'Telegram do‘konchilar\'],[\'import\',\'Excel import\']],\n agents:[[\'list\',\'Xodimlar ro‘yxati va balans\'],[\'new\',\'Xodim qo‘shish\'],[\'pay\',\'Oylik va mukofotlar\'],[\'kpi\',\'KPI va savdo rejalari\'],[\'ranking\',\'Agentlar reytingi\'],[\'visits\',\'GPS tashriflar\'],[\'apk\',\'APK agent hisoblari\'],[\'delivery\',\'Ekspeditor APK\'],[\'categories\',\'Kategoriyalar biriktirish\'],[\'registration\',\'Registratsiya so‘rovlari\'],[\'import\',\'Excel import\'],[\'staff\',\'Sex xodimlari: davomat va oylik\']],\n kassa:[[\'history\',\'Kassa tarixi\'],[\'income\',\'Kirim\'],[\'expense\',\'Chiqim\'],[\'advance\',\'Avans berish\'],[\'finance\',\'Moliyaviy nazorat\']],\n catalog:[[\'list\',\'Katalog mahsulotlari\'],[\'new\',\'Mahsulot qo‘shish\'],[\'categories\',\'Kategoriyalar tartibi\'],[\'publish\',\'Katalogni ulashish\'],[\'promo\',\'Aksiyalar va chegirmalar\'],[\'qr\',\'QR havolalar\'],[\'import\',\'Excel import\']],\n reports:[[\'finance\',\'Moliyaviy hisobot\'],[\'stock\',\'Ombor qiymati\'],[\'margin\',\'Ustama foizlari\'],[\'visits\',\'AKB va tashrif nazorati\'],[\'advanced\',\'Kengaytirilgan moliya\']],\n \'plus-finance\':[[\'overview\',\'Umumiy moliya\'],[\'credit\',\'Kredit limitlari\'],[\'expenses\',\'Xarajatlar\'],[\'telegram\',\'Telegram hisoboti\'],[\'assistant\',\'Yordamchi\']],\n \'plus-agents\':[[\'ranking\',\'Reyting\'],[\'visits\',\'GPS tashrif\']],\n \'plus-shops\':[[\'crm\',\'CRM\']],\n \'plus-warehouse\':[[\'receive\',\'Kirim va postavshiklar\'],[\'barcode\',\'Shtrix-kod va minimal qoldiq\'],[\'batch\',\'Partiya va yaroqlilik\']],\n \'plus-production\':[[\'raw\',\'Xomashyo\'],[\'recipe\',\'Retseptlar\'],[\'produce\',\'Ishlab chiqarish\'],[\'history\',\'Retsept va ishlab chiqarish tarixi\'],[\'plan\',\'Ishlab chiqarish rejasi\']],\n \'plus-delivery\':[[\'route\',\'Marshrut\']],\n receipts:[[\'receive\',\'Kirim hujjati\'],[\'suppliers\',\'Postavshiklar\'],[\'history\',\'Kirim tarixi\']]\n};\nconst titles={dashboard:\'Bosh panel\',orders:\'Buyurtmalar\',inventory:\'Sklad\',clients:\'Do‘konlar\',agents:\'Agentlar\',kassa:\'Kassa\',catalog:\'Katalog\',reports:\'Hisobot\',receipts:\'Kirim va postavshiklar\'};\nfunction classify(tab,e){\n const h=heading(e), t=norm(e.textContent), has=(...parts)=>parts.some(p=>h.includes(p)), a=s=>action(e,s);\n if(e.matches(\'form.xa-inline-import\')||has(\'exceldan\',\'excel import\'))return \'import\';\n if(tab===\'dashboard\'){\n  if(e.matches(\'.xa-hero,.xa-quick\')||q(e,\'.stat-box\'))return \'overview\';\n  if(has(\'ogohlantirish\'))return \'alerts\';\n  if(has(\'kategoriyalari ulushi\',\'kategoriyalar bo\'))return \'categories\';\n  if(has(\'bugungi\'))return \'sales\';\n  if(has(\'joriy oy\')||t.startsWith(\'joriy oy\'))return \'agents\';\n  return \'overview\';\n }\n if(tab===\'orders\'){\n  if(a(\'/add_order\')||has(\'yangi buyurtma kiritish\'))return \'new\';\n  if(has(\'yetkazib berish marshruti\'))return \'delivery\';\n  if(has(\'zakazlarni chop\',\'barcha buyurtmalar\')||a(\'/print_nakladnoy\'))return \'list\';\n }\n if(tab===\'inventory\'){\n  if(has(\'vozvrat\',\'brak nazorati\')||a(\'/warehouse/returns/save\'))return \'returns\';\n  if(has(\'sklad nazorati\'))return \'control\';\n  if(has(\'ishlab chiqarish rejasi\'))return \'production\';\n  if(has(\'partiyaviy kirim\')||a(\'/add_stock\'))return \'receive\';\n  if(has(\'ombordagi qoldiqlar\',\'qoldiqlar va narxlar\')||q(e,\'#xaBulkAdjust\'))return \'stock\';\n  if(has(\'kirim tarixi\',\'kirim hujjatlari tarixi\'))return \'history\';\n }\n if(tab===\'clients\'){\n  if(e.matches(\'a\')&&has(\'telegram\'))return \'telegram\';\n  if(has(\'do‘konlar crm\',"do\'konlar crm"))return \'crm\';\n  if(a(\'/add_shop\')||has("yangi do\'kon"))return \'new\';\n  if(has("do\'konlar ro\'yxati")||q(e,\'#xaShopBulk\'))return \'list\';\n }\n if(tab===\'agents\'){\n  if(has(\'sex xodimlari\')||a(\'/attendance\')||a(\'/staff_payment\'))return \'staff\';\n  if(has(\'oyligi va mukofot\',\'oylik va mukofot\')||a(\'/agents/pay/save\'))return \'pay\';\n  if(has(\'kpi va oylik reja\')||a(\'/agents/kpi/save\'))return \'kpi\';\n  if(has(\'ekspeditor apk\')||a(\'/delivery/accounts\'))return \'delivery\';\n  if(has(\'apk agent\')||a(\'/apk/accounts\'))return \'apk\';\n  if(has(\'kategoriyalar biriktirish\')||a(\'/agent-categories\'))return \'categories\';\n  if(has(\'registratsiya\')||a(\'/approve_agent_request\'))return \'registration\';\n  if(has(\'reyting\'))return \'ranking\';\n  if(has(\'gps\')||a(\'/business_plus/gps_visit\'))return \'visits\';\n  if(has("yangi xodim qo\'shish")||a(\'/add_agent\'))return \'new\';\n  if(has(\'xodimlar nazorati\',\'oylik balansi\')||a(\'/delete_agent/\'))return \'list\';\n }\n if(tab===\'kassa\'){\n  if(has(\'kassa tarixi\'))return \'history\';\n  if(a(\'/add_income\'))return \'income\';\n  if(a(\'/add_expense\'))return \'expense\';\n  if(a(\'/add_advance\'))return \'advance\';\n  if(has(\'moliyaviy nazorat\',\'kredit limit\'))return \'finance\';\n }\n if(tab===\'catalog\'){\n  if(has(\'ochiq havolalari\')||has(\'qr uchun\'))return \'qr\';\n  if(has(\'aksiyalar\')||a(\'/catalog/promo/save\'))return \'promo\';\n  if(a(\'/catalog_add\'))return \'new\';\n  if(a(\'/catalog_category_move\')||has(\'kategoriyalar ketma-ketligi\'))return \'categories\';\n  if(a(\'/catalog_publish_group\'))return \'publish\';\n  if(e.matches(\'.row\')||a(\'/catalog_update/\'))return \'list\';\n }\n if(tab===\'reports\'){\n  if(has(\'kengaytirilgan moliya\'))return \'advanced\';\n  if(has(\'moliyaviy hisobot\'))return \'finance\';\n  if(has(\'umumiy qiymati\'))return \'stock\';\n  if(has(\'ustama foizi\'))return \'margin\';\n  if(has(\'tashrif nazorati\')||q(e,\'#visitTable\'))return \'visits\';\n }\n if(tab===\'plus-finance\'){\n  if(has(\'kredit limiti\'))return \'credit\';\n  if(has(\'joriy oy xarajatlari\'))return \'expenses\';\n  if(has(\'telegram kunlik\'))return \'telegram\';\n  if(has(\'yordamchisi\'))return \'assistant\';\n  return \'overview\';\n }\n if(tab===\'plus-agents\')return has(\'gps\')?\'visits\':\'ranking\';\n if(tab===\'plus-shops\')return \'crm\';\n if(tab===\'plus-warehouse\'){\n  if(has(\'partiyaviy kirim\'))return \'receive\';\n  if(has(\'shtrix-kod\'))return \'barcode\';\n  if(has(\'partiya va yaroqlilik\'))return \'batch\';\n }\n if(tab===\'plus-production\'){\n  if(has("xomashyo qo\'shish",\'xomashyo qoldiqlari\'))return \'raw\';\n  if(has(\'retsept yaratish\'))return \'recipe\';\n  if(has(\'ishlab chiqarishni qayd\'))return \'produce\';\n  if(has(\'retseptlar va oxirgi\'))return \'history\';\n  if(has(\'ishlab chiqarish rejasi\'))return \'plan\';\n }\n if(tab===\'plus-delivery\')return \'route\';\n if(tab===\'receipts\'){\n  if(has(\'kirim hujjatlari tarixi\'))return \'history\';\n  if(has(\'postavshiklar\')&&!a(\'/stock_receipt\'))return \'suppliers\';\n  return \'receive\';\n }\n return \'other\';\n}\nconst col=e=>Array.from(e.classList).some(c=>/^col(?:-|$)/.test(c));\nconst ignore=e=>e.matches(\'script,style,template,.xa-nav-toolbar,.modal\');\nfunction collect(tab,root,excluded=[]){\n const units=[],wrappers=[];\n function walk(e){\n  if(ignore(e)||excluded.includes(e))return;\n  const layout=e.matches(\'.row\')||col(e);\n  const keepRow=tab===\'catalog\'||(tab===\'dashboard\'&&e.matches(\'.row\')&&!q(e,\'h6\'))||(tab===\'plus-finance\'&&e.matches(\'.row\')&&!q(e,\'h5\'));\n  if(layout&&!keepRow&&!e.matches(\'.card,.card-glass,.stat-box\')&&e.children.length){\n   wrappers.push(e);Array.from(e.children).forEach(walk);\n  }else units.push({el:e,group:classify(tab,e)});\n }\n Array.from(root.children).forEach(walk);\n return {tab,root,units,wrappers,items:(groups[tab]||[]).filter(([id])=>units.some(u=>u.group===id))};\n}\nfunction storageKey(tab){return \'xa_nav_v1:\'+tenant+\':\'+tab;}\nlet tenant=\'\'; // existing workspace storage key identifies the current tenant\nconst storeGet=k=>{try{return sessionStorage.getItem(k)}catch{return null}};\nconst storeSet=(k,v)=>{try{sessionStorage.setItem(k,v)}catch{}};\nconst sidebar=document.getElementById(\'v-pills-tab\');\nif(sidebar){const name=q(document,\'.top-bar .fw-bold\');tenant=(name?.textContent||location.pathname).trim();}\nelse tenant=\'\'; \nfunction initState(state){\n if(state.units.some(u=>u.group===\'other\'))state.items.push([\'other\',\'Qo‘shimcha bo‘limlar\']);\n if(!state.items.length)return false;\n state.toolbar=document.createElement(\'div\');state.toolbar.className=\'xa-nav-toolbar\';state.toolbar.setAttribute(\'aria-label\',\'Ichki bo‘limlar\');\n state.title=document.createElement(\'strong\');state.toolbar.append(state.title);\n state.buttons=new Map();\n state.items.forEach(([id,label])=>{\n  const b=document.createElement(\'button\');b.type=\'button\';b.className=\'xa-nav-chip\';b.textContent=label;\n  b.addEventListener(\'click\',()=>select(state,id,true));state.toolbar.append(b);state.buttons.set(id,b);\n });\n if(state.tab.startsWith(\'plus-\')||state.tab===\'receipts\'){\n  const ref=state.units[0].el;let first=ref;while(first.parentElement&&first.parentElement!==state.root)first=first.parentElement;\n  state.root.insertBefore(state.toolbar,first);\n }else state.root.prepend(state.toolbar);\n state.selected=storeGet(storageKey(state.tab));\n if(!state.items.some(([id])=>id===state.selected))state.selected=state.items[0][0];\n return true;\n}\nfunction select(state,id,scroll=false){\n if(!state.items.some(([key])=>key===id))return;\n state.selected=id;storeSet(storageKey(state.tab),id);\n const label=state.items.find(([key])=>key===id)[1];\n state.title.textContent=(state.tab===\'agents\'&&id===\'staff\')?\'Sex xodimlari / Davomat va oylik\':(titles[state.tab]||\'Bo‘lim\')+\' / \'+label;\n state.buttons.forEach((b,key)=>{if(state.tab===\'agents\')b.classList.toggle(\'xa-nav-hidden\',id===\'staff\'||key===\'staff\');if(key===id)b.setAttribute(\'aria-current\',\'page\');else b.removeAttribute(\'aria-current\')});\n state.units.forEach(u=>{\n  u.el.classList.toggle(\'xa-nav-hidden\',u.group!==id);\n  if(u.group===id&&u.el.matches(\'details\'))u.el.open=true;\n });\n // Collapse structural rows/columns only when every underlying unit is hidden.\n [...state.wrappers].reverse().forEach(e=>{\n  const active=state.units.some(u=>e.contains(u.el)&&u.group===id);\n  e.classList.toggle(\'xa-nav-hidden\',!active);\n  e.classList.remove(\'xa-nav-wide\');\n });\n state.wrappers.filter(e=>e.matches(\'.row\')).forEach(row=>{\n  const visible=Array.from(row.children).filter(e=>col(e)&&!e.classList.contains(\'xa-nav-hidden\'));\n  if(visible.length===1)visible[0].classList.add(\'xa-nav-wide\');\n });\n if(state.tab===\'agents\'&&sidebar)updateStaff();\n if(scroll) window.scrollTo({top:0,behavior:\'auto\'});\n // Resize charts when a previously hidden section becomes visible.\n requestAnimationFrame(()=>window.dispatchEvent(new Event(\'resize\')));\n}\nconst states=new Map();\nlet staffBtn=null, agentBtn=null;\nfunction updateStaff(){\n const chosen=states.get(\'agents\')?.selected===\'staff\'&&agentBtn?.classList.contains(\'active\');\n if(sidebar)sidebar.classList.toggle(\'xa-nav-staff-active\',!!chosen);\n if(staffBtn)staffBtn.classList.toggle(\'xa-nav-selected\',!!chosen);\n}\nlet flyout=null,anchor=null,hideTimer=0;\nfunction closeMenu(){clearTimeout(hideTimer);if(anchor)anchor.setAttribute(\'aria-expanded\',\'false\');anchor=null;if(flyout)flyout.hidden=true;}\nfunction delayClose(){clearTimeout(hideTimer);hideTimer=setTimeout(closeMenu,240);}\nfunction positionMenu(){\n if(!anchor||!flyout||flyout.hidden)return;\n const r=anchor.getBoundingClientRect(),small=window.matchMedia(\'(max-width:768px)\').matches;\n let left=small?r.left:r.right-2, top=small?r.bottom-1:r.top;\n if(left+flyout.offsetWidth>innerWidth-8)left=small?innerWidth-flyout.offsetWidth-8:Math.max(8,r.left-flyout.offsetWidth+2);\n top=Math.max(8,Math.min(top,innerHeight-flyout.offsetHeight-8));\n flyout.style.left=Math.max(8,left)+\'px\';flyout.style.top=top+\'px\';\n}\nfunction openMenu(btn,title,items){\n clearTimeout(hideTimer);if(anchor&&anchor!==btn)anchor.setAttribute(\'aria-expanded\',\'false\');\n anchor=btn;btn.setAttribute(\'aria-expanded\',\'true\');flyout.replaceChildren();\n const h=document.createElement(\'div\');h.className=\'xa-nav-heading\';h.textContent=title;flyout.append(h);\n items.forEach(item=>{\n  const b=document.createElement(item.href?\'a\':\'button\');\n  if(item.href)b.href=item.href;else b.type=\'button\';\n  b.className=\'xa-nav-chip\';b.textContent=item.label;\n  if(item.current)b.setAttribute(\'aria-current\',\'page\');\n  if(!item.href)b.addEventListener(\'click\',()=>{item.run();closeMenu()});else b.addEventListener(\'click\',closeMenu);\n  flyout.append(b);\n });\n flyout.hidden=false;positionMenu();\n}\nfunction registerFlyout(btn,title,getItems,activateOnClick=false){\n btn.setAttribute(\'aria-haspopup\',\'true\');btn.setAttribute(\'aria-expanded\',\'false\');\n const arrow=document.createElement(\'span\');arrow.className=\'xa-nav-arrow\';arrow.textContent=\'›\';arrow.setAttribute(\'aria-hidden\',\'true\');btn.append(arrow);\n const open=()=>openMenu(btn,title,getItems());\n btn.addEventListener(\'pointerenter\',e=>{if(e.pointerType===\'mouse\')open()});\n btn.addEventListener(\'pointerleave\',delayClose);\n // Existing Bootstrap tab behavior remains intact; touch users choose from this menu.\n btn.addEventListener(\'click\',e=>{if(activateOnClick)e.preventDefault();open()});\n btn.addEventListener(\'keydown\',e=>{if(e.key===\'ArrowRight\'||e.key===\'ArrowDown\'){e.preventDefault();open();q(flyout,\'.xa-nav-chip\')?.focus()}});\n}\nfunction itemsFor(state,trigger,staffOnly=false){\n const items=state.items.filter(([id])=>staffOnly?id===\'staff\':id!==\'staff\').map(([id,label])=>({label,current:state.selected===id,run:()=>{\n  select(state,id,true);\n  if(trigger&&!trigger.classList.contains(\'active\')){if(window.bootstrap?.Tab)window.bootstrap.Tab.getOrCreateInstance(trigger).show();else trigger.click();}\n  updateStaff();\n }}));\n if(!staffOnly&&state.tab===\'agents\'){\n  if(states.get(\'reports\')?.items.some(([id])=>id===\'visits\'))items.push({label:\'AKB / tashrif nazorati\',run:()=>jump(\'reports\',\'visits\')});\n  if(states.get(\'kassa\')?.items.some(([id])=>id===\'advance\'))items.push({label:\'Avans berish\',run:()=>jump(\'kassa\',\'advance\')});\n }\n if(state.tab===\'inventory\'){\n  const receipt=state.root.querySelector(\'a[href="/stock_receipts"]\');if(receipt)items.push({label:\'Kirim hujjatlari / postavshiklar\',href:receipt.getAttribute(\'href\')});\n  const prod=state.root.querySelector(\'a[href="/business_plus?section=production"]\');if(prod)items.push({label:\'Ishlab chiqarish / xomashyo\',href:prod.getAttribute(\'href\')});\n }\n return items;\n}\nfunction jump(tab,id){const s=states.get(tab), b=q(sidebar,\'[data-bs-target="#tab-\'+tab+\'"]\');if(s&&b){select(s,id,true);if(!b.classList.contains(\'active\'))window.bootstrap?.Tab.getOrCreateInstance(b).show();}}\nfunction init(){\n if(sidebar){\n  qa(sidebar,\'[data-bs-target^="#tab-"]\').forEach(b=>{\n   const tab=b.dataset.bsTarget.slice(5),root=document.getElementById(\'tab-\'+tab);\n   if(!root||!groups[tab])return;\n   const s=collect(tab,root);\n   if(!initState(s))return;\n   states.set(tab,s);\n   select(s,s.selected);\n  });\n  flyout=document.createElement(\'div\');flyout.className=\'xa-nav-flyout\';flyout.hidden=true;flyout.setAttribute(\'aria-label\',\'Ichki bo‘limlar\');document.body.append(flyout);\n  flyout.addEventListener(\'pointerenter\',()=>clearTimeout(hideTimer));flyout.addEventListener(\'pointerleave\',delayClose);\n  qa(sidebar,\'[data-bs-target^="#tab-"]\').forEach(b=>{\n   const tab=b.dataset.bsTarget.slice(5),s=states.get(tab);if(!s)return;\n   registerFlyout(b,s.tab===\'agents\'?\'Agentlar\':titles[tab],()=>itemsFor(s,b));\n   b.addEventListener(\'shown.bs.tab\',()=>{select(s,s.selected);updateStaff()});\n   if(tab===\'agents\')agentBtn=b;\n  });\n  const s=states.get(\'agents\');\n  if(s?.items.some(([id])=>id===\'staff\')&&agentBtn){\n   staffBtn=document.createElement(\'button\');staffBtn.type=\'button\';staffBtn.className=\'nav-link xa-nav-staff\';staffBtn.innerHTML=\'<i class="bi bi-person-badge"></i>Sex xodimlari\';\n   agentBtn.after(staffBtn);\n   registerFlyout(staffBtn,\'Sex xodimlari\',()=>itemsFor(s,agentBtn,true));\n   staffBtn.addEventListener(\'click\',()=>jump(\'agents\',\'staff\'));\n   agentBtn.addEventListener(\'click\',()=>{if(s.selected===\'staff\')select(s,\'list\');});\n   // In the agents toolbar, staff remains reachable via its separate sidebar item.\n   s.buttons.get(\'staff\')?.classList.add(\'xa-nav-hidden\');\n   updateStaff();\n  }\n  const finance=q(sidebar,\'a[href="/business_plus?section=finance"]\');\n  if(finance)registerFlyout(finance,\'Moliyaviy\',()=>groups[\'plus-finance\'].map(([id,label])=>({label,href:finance.getAttribute(\'href\')+\'#xa-sub-\'+id})),true);\n  const prod=states.get(\'inventory\')?.root.querySelector(\'a[href="/business_plus?section=production"]\');\n  if(prod){\n   const b=document.createElement(\'a\');b.href=prod.getAttribute(\'href\');b.className=\'nav-link text-decoration-none\';b.innerHTML=\'<i class="bi bi-building"></i>Ishlab chiqarish\';\n   const inv=q(sidebar,\'[data-bs-target="#tab-inventory"]\');inv.after(b);\n   registerFlyout(b,\'Ishlab chiqarish\',()=>groups[\'plus-production\'].map(([id,label])=>({label,href:b.getAttribute(\'href\')+\'#xa-sub-\'+id})),true);\n  }\n  document.addEventListener(\'pointerdown\',e=>{if(anchor&&!anchor.contains(e.target)&&!flyout.contains(e.target))closeMenu()});\n  document.addEventListener(\'keydown\',e=>{if(e.key===\'Escape\'&&anchor){const b=anchor;closeMenu();b.focus()}});\n  window.addEventListener(\'resize\',positionMenu);window.addEventListener(\'scroll\',positionMenu,true);\n }else{\n  const main=q(document,\'main\');if(!main)return;\n  const params=new URLSearchParams(location.search);\n  const tab=location.pathname.includes(\'stock_receipt\')?\'receipts\':\'plus-\'+(params.get(\'section\')||\'finance\');\n  if(!groups[tab])return;\n  // Existing header and module navigation are not content sections.\n  const excluded=Array.from(main.children).filter((e,i)=>i===0||e.matches(\'.module-nav\'));\n  const s=collect(tab,main,excluded);if(!initState(s))return;\n  const hash=location.hash.startsWith(\'#xa-sub-\')?location.hash.slice(8):null;\n  select(s,tab===\'receipts\'&&location.pathname.startsWith(\'/stock_receipt/\')?\'receive\':s.items.some(([id])=>id===hash)?hash:s.selected);\n  window.addEventListener(\'hashchange\',()=>{const id=location.hash.slice(8);if(location.hash.startsWith(\'#xa-sub-\'))select(s,id,true)});\n  flyout=document.createElement(\'div\');flyout.className=\'xa-nav-flyout\';flyout.hidden=true;document.body.append(flyout);\n  flyout.addEventListener(\'pointerenter\',()=>clearTimeout(hideTimer));flyout.addEventListener(\'pointerleave\',delayClose);\n  qa(main,\'.module-nav a[href*="section="]\').forEach(b=>{\n   const key=\'plus-\'+new URL(b.href,location.href).searchParams.get(\'section\');\n   if(groups[key]?.length>1)registerFlyout(b,b.textContent.trim(),()=>groups[key].map(([id,label])=>({label,href:b.getAttribute(\'href\')+\'#xa-sub-\'+id})),true);\n  });\n  document.addEventListener(\'pointerdown\',e=>{if(anchor&&!anchor.contains(e.target)&&!flyout.contains(e.target))closeMenu()});\n  document.addEventListener(\'keydown\',e=>{if(e.key===\'Escape\'&&anchor){const b=anchor;closeMenu();b.focus()}});\n  window.addEventListener(\'resize\',positionMenu);window.addEventListener(\'scroll\',positionMenu,true);\n }\n}\nif(document.readyState===\'loading\')document.addEventListener(\'DOMContentLoaded\',init,{once:true});else init();\n})();\n</script>\n'
+HTML_TEMPLATE = HTML_TEMPLATE.replace("</body>", _XA_NAVIGATION_V1 + "</body>", 1)
+
 
 @app.after_request
 def xa_sales_modern_pages(response):
@@ -5824,7 +5912,18 @@ def operator_dashboard():
           
           u_dict['advance_sum'] = total_adv
           u_dict['calculated_salary'] = calculated_salary
-          u_dict['final_salary'] = calculated_salary - total_adv
+          manual_bonus = 0
+          if str(u_dict.get('role', '')).lower() == 'agent':
+              xa_pay_init(conn)
+              bonus_row = conn.execute(
+                  "SELECT COALESCE(SUM(amount), 0) AS total FROM xa_pay_awards WHERE agent_id = ? AND voided = 0",
+                  (u_dict['tg_id'],)
+              ).fetchone()
+              manual_bonus = bonus_row['total'] or 0
+
+          u_dict['manual_bonus'] = manual_bonus
+          u_dict['calculated_salary'] = calculated_salary + manual_bonus
+          u_dict['final_salary'] = calculated_salary + manual_bonus - total_adv
           agents_salary_data.append(u_dict)
 
   cat_data = conn.execute('SELECT category, SUM(stock * optom_price) as val FROM products GROUP BY category').fetchall()
@@ -7534,6 +7633,8 @@ BUSINESS_PLUS_TEMPLATE = r'''<!doctype html>
 </main><script>function addRecipeRow(){const c=document.getElementById('recipeRows');const r=c.querySelector('.recipe-row').cloneNode(true);r.querySelector('select').selectedIndex=0;r.querySelector('input').value='';c.appendChild(r);}function gps(){let s=document.getElementById('gpsStatus');if(!navigator.geolocation){s.textContent='GPS qo‘llanmaydi';return;}s.textContent='GPS olinmoqda...';navigator.geolocation.getCurrentPosition(p=>{document.getElementById('lat').value=p.coords.latitude;document.getElementById('lon').value=p.coords.longitude;s.textContent='GPS olindi. Endi tashrifni saqlang.';},e=>s.textContent='GPS xatosi: '+e.message,{enableHighAccuracy:true,timeout:15000});}</script><script>document.addEventListener('DOMContentLoaded',()=>{const a=document.getElementById('exportCurrentPage');if(a){const p=new URLSearchParams(location.search);a.href='/export_excel?view='+encodeURIComponent('section:'+(p.get('section')||'finance'));}});</script></body></html>
 '''
 
+BUSINESS_PLUS_TEMPLATE = BUSINESS_PLUS_TEMPLATE.replace("</body>", _XA_NAVIGATION_V1 + "</body>", 1)
+
 def ensure_business_plus_schema(conn):
     for sql in [
         "ALTER TABLE shops ADD COLUMN credit_limit REAL DEFAULT 0",
@@ -7674,6 +7775,8 @@ STOCK_RECEIPT_TEMPLATE = r'''<!doctype html><html lang="uz"><head><meta charset=
 <div class="col-xl-5"><div class="card p-3"><h5>🏢 Postavshiklar</h5><p class="muted small">Avval postavshikni shu yerda ro‘yxatga qo‘shing. Keyin kirim hujjatida ro‘yxatdan tanlaysiz. Har bir postavshik nomi, telefoni va izohini keyin tahrirlash mumkin.</p><form method="post" action="/supplier/add" class="border rounded p-2 mb-3"><div class="mb-2"><label class="form-label small fw-bold">Yangi postavshik nomi</label><input class="form-control" name="name" placeholder="Masalan: Baraka Trade" required></div><div class="row g-2"><div class="col-6"><input class="form-control" name="phone" placeholder="Telefon"></div><div class="col-6"><input class="form-control" name="note" placeholder="Izoh"></div></div><button class="btn btn-success w-100 mt-2">+ Postavshikni saqlash</button></form><h6 class="fw-bold">Mavjud postavshiklar ({{suppliers|length}})</h6>{% for sp in suppliers %}<form method="post" action="/supplier/{{sp.id}}/edit" class="row g-2 border-bottom py-2"><div class="col-5"><input class="form-control form-control-sm" name="name" value="{{sp.name}}" required></div><div class="col-4"><input class="form-control form-control-sm" name="phone" value="{{sp.phone}}" placeholder="Telefon"></div><div class="col-3"><button class="btn btn-sm btn-outline-primary w-100">Saqlash</button></div><div class="col-12"><input class="form-control form-control-sm" name="note" value="{{sp.note}}" placeholder="Izoh"></div></form>{% else %}<p class="muted">Hali postavshik qo‘shilmagan. Yuqoridagi forma orqali birinchi postavshikni kiriting.</p>{% endfor %}</div></div></div>
 <div class="card p-3 mt-3"><h5>📚 Kirim hujjatlari tarixi</h5><div class="table-responsive"><table class="table table-sm table-hover"><thead><tr><th>Sana</th><th>Postavshik</th><th>Hujjat №</th><th>Mahsulotlar</th><th>Jami</th><th></th></tr></thead><tbody>{% for r in receipts %}<tr><td>{{r.receipt_date}}</td><td>{{r.supplier_name}}</td><td>{{r.invoice_no or '—'}}</td><td>{{r.item_count}} xil</td><td>{{'{:,.0f}'.format(r.total_amount)}} so‘m</td><td><a class="btn btn-sm btn-outline-primary" href="/stock_receipt/{{r.id}}">Tahrirlash</a></td></tr>{% else %}<tr><td colspan="6" class="text-center muted">Kirim hujjatlari hali yo‘q.</td></tr>{% endfor %}</tbody></table></div></div></main>
 <script>const productOptions={{ product_options|safe }};function calcReceiptTotal(){let total=0;document.querySelectorAll('#itemsTable tbody tr').forEach(tr=>{const q=parseFloat(tr.querySelector('[name="qty[]"]')?.value||0)||0;const c=parseFloat(tr.querySelector('[name="unit_cost[]"]')?.value||0)||0;total+=q*c;});const el=document.getElementById('receiptTotalPreview');if(el)el.textContent=new Intl.NumberFormat('uz-UZ',{maximumFractionDigits:0}).format(total);}function addRow(){const tr=document.createElement('tr');tr.innerHTML='<td><select class="form-select form-select-sm" name="product_id[]" required>'+productOptions+'</select></td><td><input class="form-control form-control-sm" type="number" min="0.001" step="0.001" name="qty[]" required></td><td><input class="form-control form-control-sm" type="number" min="0" step="any" name="unit_cost[]" required></td><td><input class="form-control form-control-sm" type="number" min="0" step="any" name="optom_price[]"></td><td><input class="form-control form-control-sm" name="batch_code[]"></td><td><input class="form-control form-control-sm" type="date" name="produced_date[]"></td><td><input class="form-control form-control-sm" type="date" name="expiry_date[]"></td><td><button type="button" class="btn btn-sm btn-outline-danger" onclick="this.closest(\'tr\').remove();calcReceiptTotal()">×</button></td>';document.querySelector('#itemsTable tbody').appendChild(tr);calcReceiptTotal();}document.addEventListener('input',e=>{if(e.target.matches('[name="qty[]"],[name="unit_cost[]"]'))calcReceiptTotal();});document.addEventListener('click',e=>{if(e.target.closest('#itemsTable .btn-outline-danger'))setTimeout(calcReceiptTotal,0);});document.addEventListener('DOMContentLoaded',calcReceiptTotal);calcReceiptTotal();</script></body></html>''' 
+
+STOCK_RECEIPT_TEMPLATE = STOCK_RECEIPT_TEMPLATE.replace("</body>", _XA_NAVIGATION_V1 + "</body>", 1)
 
 
 def _stock_receipt_page(receipt_id=None):
@@ -8407,7 +8510,7 @@ def apk_data():
             sh['visited_today']=sh['visited_today'] or sh['ordered_today']
         active={r['shop_name'] for r in orders if r['status'] not in ('Bekor qilindi','Bekor')}
         xa_control_schema(c)
-        return jsonify(gps_enabled=bool(c.execute('SELECT enabled FROM xa_control_settings WHERE id=1').fetchone()[0]),agent=u['name'],company_name=xa_tenant(tid)['name'],can_add_shop=bool(u['can_add_shop']),salary=apk_shared_salary(c,u['name']),shops=shops,products=products,orders=orders,stats=dict(today=today,sales=sum(safe_number(r['total_sum']) for r in daily),count=len(daily),akb=len(active),okb=len(shops),planned=sum(x['planned_today'] for x in shops),visited=sum(x['planned_today'] and x['visited_today'] for x in shops)))
+        return jsonify(gps_enabled=bool(c.execute('SELECT enabled FROM xa_control_settings WHERE id=1').fetchone()[0]),agent=u['name'],company_name=xa_tenant(tid)['name'],can_add_shop=bool(u['can_add_shop']),salary=xa_pay_api_salary(c,u),shops=shops,products=products,orders=orders,stats=dict(today=today,sales=sum(safe_number(r['total_sum']) for r in daily),count=len(daily),akb=len(active),okb=len(shops),planned=sum(x['planned_today'] for x in shops),visited=sum(x['planned_today'] and x['visited_today'] for x in shops)))
 
 
 @app.post('/apk/api/shop')
@@ -8770,7 +8873,7 @@ def _xa_scoped_wsgi(environ,start_response):
                 query=environ.get('QUERY_STRING',''); return _xa_wsgi_redirect(prefix+rest+('?' +query if query else ''),302)(environ,start_response)
             environ['xa.scope']='tenant:'+tid; environ['xa.tenant']=tid; environ['xa.cookie_path']=prefix+'/'
             if rest!='/':
-                if rest.split('/')[1] in _xa_global_segments: return _xa_wsgi_redirect(prefix+'/',302)(environ,start_response)
+                if rest.split('/')[1] in _xa_global_segments and rest != '/apk/accounts': return _xa_wsgi_redirect(prefix+'/',302)(environ,start_response)
                 environ['PATH_INFO']=rest; environ['SCRIPT_NAME']=environ.get('SCRIPT_NAME','')+prefix
             else:
                 environ['PATH_INFO']='/'+tid+'/'
@@ -8786,6 +8889,7 @@ def _xa_scoped_response(response):
     def scoped(path):
         if not path.startswith('/') or path.startswith('//'): return path
         first=re.split(r'[/#?]',path[1:],1)[0]
+        if path.split('?',1)[0].split('#',1)[0] == '/apk/accounts': return prefix+path
         if path.startswith(('/delivery/api/', '/product/')) or first in _xa_global_segments or first==prefix[1:]: return path
         if first==tid and path=='/'+tid+'/': return prefix+'/'
         if first=='login': return prefix+'/'
@@ -8950,6 +9054,147 @@ def xa_kpi_save():
         if c is not None: c.close()
     return redirect('/workspace?kpi_month='+month+'#tab-agents')
 
+
+
+# ===== XA agent monthly remuneration =====
+def xa_pay_init(c):
+    c.execute("""CREATE TABLE IF NOT EXISTS xa_pay_rates (
+        agent_id INTEGER NOT NULL, month TEXT NOT NULL, amount INTEGER NOT NULL CHECK(amount>=0),
+        PRIMARY KEY(agent_id,month))""")
+    c.execute("""CREATE TABLE IF NOT EXISTS xa_pay_awards (
+        id INTEGER PRIMARY KEY, agent_id INTEGER NOT NULL, month TEXT NOT NULL,
+        award_date TEXT NOT NULL, amount INTEGER NOT NULL CHECK(amount>0),
+        reason TEXT NOT NULL, request_id TEXT UNIQUE NOT NULL, voided INTEGER NOT NULL DEFAULT 0)""")
+    c.execute("""CREATE TABLE IF NOT EXISTS xa_pay_goal_rewards (
+        agent_id INTEGER NOT NULL, month TEXT NOT NULL,
+        sales INTEGER NOT NULL DEFAULT 0 CHECK(sales>=0),
+        akb INTEGER NOT NULL DEFAULT 0 CHECK(akb>=0),
+        visits INTEGER NOT NULL DEFAULT 0 CHECK(visits>=0),
+        PRIMARY KEY(agent_id,month))""")
+
+
+def xa_pay_monthly(c, aid, month, kpi_row=None):
+    xa_pay_init(c)
+    a=c.execute("SELECT name FROM users WHERE tg_id=? AND lower(role)='agent'",(aid,)).fetchone()
+    if not a: return None
+    if kpi_row is None:
+        kpi_row=next((r for r in xa_kpi_rows(c,month) if r['id']==aid),None)
+    duplicate=bool(kpi_row and kpi_row['duplicate'])
+    rate=c.execute("SELECT month,amount FROM xa_pay_rates WHERE agent_id=? AND month<=? ORDER BY month DESC LIMIT 1",(aid,month)).fetchone()
+    fixed=rate['amount'] if rate else 0
+    awards=c.execute("SELECT id,award_date,amount,reason,voided FROM xa_pay_awards WHERE agent_id=? AND month=? ORDER BY award_date DESC,id DESC",(aid,month)).fetchall()
+    manual=sum(x['amount'] for x in awards if not x['voided'])
+    goal=c.execute("SELECT sales,akb,visits FROM xa_pay_goal_rewards WHERE agent_id=? AND month=?",(aid,month)).fetchone()
+    amounts=[goal[k] if goal else 0 for k in ('sales','akb','visits')]
+    earned=[v if kpi_row and not duplicate and t>0 and actual>=t else 0 for v,t,actual in zip(amounts,kpi_row['targets'] if kpi_row else [0]*3,kpi_row['actual'] if kpi_row else [0]*3)]
+    combined=(kpi_row['earned'] if kpi_row else 0)
+    kpi=combined+sum(earned)
+    commission=advances=0
+    if not duplicate:
+        old=apk_shared_salary(c,a['name'],month)
+        commission,advances=old['earned'],old['advances']
+    gross=commission+fixed+manual+kpi
+    return dict(month=month, name=a['name'], agent_id=aid, commission=commission,
+        fixed=fixed, fixed_since=rate['month'] if rate else '', manual_bonus=manual,
+        bonus_items=[dict(x) for x in awards], goal_amounts=amounts, goal_earned=earned,
+        combined_kpi=combined, kpi=kpi, gross=None if duplicate else gross,
+        advances=advances, balance=None if duplicate else gross-advances, duplicate=duplicate)
+
+
+def xa_pay_api_salary(c,u):
+    salary=apk_shared_salary(c,u['name'])
+    month=xa_kpi_month()
+    monthly=xa_pay_monthly(c,u['tg_id'],month)
+    if monthly:
+        monthly={k:v for k,v in monthly.items() if k not in ('bonus_items','name','agent_id')}
+        salary['monthly']=monthly
+    c.commit()
+    return salary
+
+
+def xa_pay_amount(value, minimum=0):
+    if not re.fullmatch(r'[0-9]{1,13}',str(value or '')):
+        raise ValueError('Summa faqat butun raqam bo‘lishi kerak')
+    n=int(value)
+    if not minimum<=n<=10**12: raise ValueError('Summa chegarasi')
+    return n
+
+
+@app.context_processor
+def xa_pay_context():
+    if request.endpoint!='index' or not xa_kpi_allowed(): return {'xa_pay_panel':None}
+    month=xa_kpi_month(request.args.get('kpi_month'))
+    c=None
+    try:
+        c=get_db_connection()
+        rows=[]
+        for k in xa_kpi_rows(c,month):
+            p=xa_pay_monthly(c,k['id'],month,k)
+            if p:
+                p['request_id']=uuid.uuid4().hex
+                rows.append(p)
+        c.commit()
+        return {'xa_pay_panel':dict(month=month,rows=rows,csrf=session.setdefault('xa_pay_csrf',uuid.uuid4().hex),message=session.pop('xa_pay_message',''))}
+    except Exception:
+        app.logger.exception('Agent oylik hisobi xatosi')
+        return {'xa_pay_panel':dict(month=month,rows=[],message='Oylik ma’lumotlarini yuklab bo‘lmadi.')}
+    finally:
+        if c is not None: c.close()
+
+
+@app.post('/agents/pay/save')
+def xa_pay_save():
+    if not xa_kpi_allowed(): abort(403)
+    csrf=session.get('xa_pay_csrf','')
+    if not csrf or not hmac.compare_digest(csrf,request.form.get('csrf','')): abort(403)
+    month=xa_kpi_month(request.form.get('month'))
+    c=None
+    try:
+        if month!=request.form.get('month'): raise ValueError('Oy')
+        aid=int(request.form['agent_id'])
+        action=request.form.get('action')
+        c=get_db_connection()
+        with c:
+            xa_pay_init(c)
+            if not c.execute("SELECT 1 FROM users WHERE tg_id=? AND lower(role)='agent'",(aid,)).fetchone(): raise ValueError('Agent')
+            if action=='fixed':
+                amount=xa_pay_amount(request.form.get('amount'))
+                c.execute("""INSERT INTO xa_pay_rates(agent_id,month,amount) VALUES(?,?,?)
+                    ON CONFLICT(agent_id,month) DO UPDATE SET amount=excluded.amount""",(aid,month,amount))
+                log_audit(c,'Doimiy qo‘shimcha oylik','agent',aid,f'{month}: {amount}')
+            elif action=='goals':
+                amounts=[xa_pay_amount(request.form.get(k)) for k in ('sales','akb','visits')]
+                c.execute("""INSERT INTO xa_pay_goal_rewards(agent_id,month,sales,akb,visits) VALUES(?,?,?,?,?)
+                    ON CONFLICT(agent_id,month) DO UPDATE SET sales=excluded.sales,akb=excluded.akb,visits=excluded.visits""",(aid,month,*amounts))
+                log_audit(c,'KPI alohida mukofotlari','agent',aid,f'{month}: {amounts}')
+            elif action=='award':
+                amount=xa_pay_amount(request.form.get('amount'),1)
+                day=request.form.get('award_date','')
+                reason=request.form.get('reason','').strip()
+                rid=request.form.get('request_id','')
+                if not re.fullmatch(r'[0-9a-f]{32}',rid) or not 1<=len(reason)<=250: raise ValueError('Sabab')
+                if not re.fullmatch(r'\d{4}-\d{2}-\d{2}',day) or datetime.strptime(day,'%Y-%m-%d').strftime('%Y-%m-%d')!=day or day[:7]!=month: raise ValueError('Sana')
+                result=c.execute("""INSERT INTO xa_pay_awards(agent_id,month,award_date,amount,reason,request_id)
+                    VALUES(?,?,?,?,?,?) ON CONFLICT(request_id) DO NOTHING""",(aid,month,day,amount,reason,rid))
+                if result.rowcount: log_audit(c,'Bir martalik mukofot','agent',aid,f'{day}: {amount}; {reason}')
+            elif action=='void':
+                ident=int(request.form['award_id'])
+                result=c.execute("UPDATE xa_pay_awards SET voided=1 WHERE id=? AND agent_id=? AND month=? AND voided=0",(ident,aid,month))
+                if result.rowcount: log_audit(c,'Mukofot bekor qilindi','agent',aid,f'{month}: #{ident}')
+            else: raise ValueError('Amal')
+        session['xa_pay_message']='Oylik sozlamalari saqlandi.'
+    except (ValueError,KeyError,TypeError,OverflowError):
+        session['xa_pay_message']='Oy, agent, summa va sababni tekshiring.'
+    except Exception:
+        app.logger.exception('Agent oylik sozlamalarida xato')
+        session['xa_pay_message']='Saqlab bo‘lmadi.'
+    finally:
+        if c is not None: c.close()
+    return redirect('/workspace?kpi_month='+month+'#tab-agents')
+
+
+# Browser admin routes must keep the tenant session; APK API stays global.
+_xa_root_segments.add('agents')
 
 
 # ===== XA warehouse returns and losses =====
